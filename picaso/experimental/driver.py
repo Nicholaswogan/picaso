@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from pathlib import Path
 import re
 from collections import OrderedDict
@@ -544,10 +544,12 @@ class RadtranPhase:
     cos_theta: float = np.nan
     latitude: np.ndarray = None
     longitude: np.ndarray = None
+    _prepared_geometry: InitVar[bool] = False
 
-    def __post_init__(self):
+    def __post_init__(self, _prepared_geometry):
         self._validate()
-        self._refresh_geometry()
+        if not _prepared_geometry:
+            self._refresh_geometry()
 
     def _validate(self):
         if self.numg <= 0:

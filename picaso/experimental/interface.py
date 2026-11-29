@@ -312,6 +312,12 @@ def bundle_to_settings(bundle):
     approx = bundle.inputs["approx"]
     if not isinstance(approx, dict):
         raise ValueError(f"bundle.inputs['approx'] must be a dict, got {type(approx)!r}")
+    rt_method = approx.get("rt_method", "toon")
+    if rt_method != "toon":
+        raise ValueError(f"the experimental solver only supports rt_method='toon', got {rt_method!r}")
+    if approx.get("get_lvl_flux", False):
+        raise ValueError("the experimental solver does not support get_lvl_flux=True")
+
     if "rt_params" not in approx:
         raise ValueError("bundle.inputs['approx'] must contain an 'rt_params' section")
 
@@ -390,16 +396,25 @@ def bundle_to_phase(bundle):
         raise ValueError(f"bundle.inputs['phase_angle'] must be scalar, got {type(phase_angle)!r}")
     if not isinstance(disco, dict):
         raise ValueError(f"bundle.inputs['disco'] must be a dict, got {type(disco)!r}")
-    if "num_gangle" not in disco:
-        raise ValueError("bundle.inputs['disco'] must contain a 'num_gangle' field")
-    if "num_tangle" not in disco:
-        raise ValueError("bundle.inputs['disco'] must contain a 'num_tangle' field")
+    array_fields = ("gangle", "gweight", "tangle", "tweight", "ubar0", "ubar1", "latitude", "longitude")
+    for field in ("num_gangle", "num_tangle", "cos_theta", *array_fields):
+        if field not in disco:
+            raise ValueError(f"bundle.inputs['disco'] must contain a {field!r} field")
 
+    numg = int(disco["num_gangle"])
+    numt = int(disco["num_tangle"])
     return driver.RadtranPhase(
-        numg=int(disco["num_gangle"]),
-        numt=int(disco["num_tangle"]),
+        # Keep a raw-equivalent count for later geometry updates.
+        numg=2 * numg if numt == 1 else numg,
+        numt=numt,
         phase_angle=float(phase_angle),
+        effective_numg=numg,
+        effective_numt=numt,
+        cos_theta=float(disco["cos_theta"]),
+        _prepared_geometry=True,
+        **{field: np.asarray(disco[field]) for field in array_fields},
     )
+
 
 def build_returns(opacityclass: ExperimentalRT, calculation: str):
 
@@ -491,13 +506,13 @@ def picaso(
     if not isinstance(opacityclass, ExperimentalRT):
         raise ValueError(f"opacityclass must be an ExperimentalRT, got {type(opacityclass)!r}")
     
-    # Convert inputs
+    # Validate the requested solver before preparing the inputs.
+    settings = bundle_to_settings(bundle)
     atmosphere = bundle_to_atmosphere(bundle)
     planet = bundle_to_planet(bundle)
     clouds = bundle_to_clouds(bundle, opacityclass, atmosphere)
     surface = bundle_to_surface(bundle, opacityclass)
     star = bundle_to_star(bundle)
-    settings = bundle_to_settings(bundle)
     phase = bundle_to_phase(bundle)
     exclude_mol = _convert_legacy_exclude_mol(bundle.inputs.get("atmosphere", {}).get("exclude_mol", None))
     # Settings
