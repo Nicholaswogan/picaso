@@ -2659,15 +2659,17 @@ class Radtran:
         self.nwavelength_chunks = None
 
     def _set_wavelength_chunks(self, nwavelengths_per_chunk):
-
-        # Work out the wavelength chunking
-        self.nwavelengths_per_chunk = nwavelengths_per_chunk
-        if self.nwavelengths_per_chunk is None:
-            self.nwavelengths_per_chunk = self.opacities.nwavelength
-        if self.nwavelengths_per_chunk <= 0:
+        if nwavelengths_per_chunk is not None and nwavelengths_per_chunk <= 0:
             raise ValueError("nwavelengths_per_chunk must be positive")
-        # Number of wavelength chunks
-        self.nwavelength_chunks = (self.opacities.nwavelength + self.nwavelengths_per_chunk - 1) // self.nwavelengths_per_chunk
+
+        nwavelength = self.opacities.nwavelength
+        # Correlated-k kernels index the resident tables from the start of the
+        # selected wavelength grid, so process that grid in one chunk.
+        if nwavelengths_per_chunk is None or isinstance(self.opacities, RadtranOpacitiesCK):
+            nwavelengths_per_chunk = nwavelength
+
+        self.nwavelengths_per_chunk = nwavelengths_per_chunk
+        self.nwavelength_chunks = (nwavelength + nwavelengths_per_chunk - 1) // nwavelengths_per_chunk
 
     def _setup_atmosphere(self, atm: Atmosphere, planet: Planet):
         "Setup atmospheric grid."
@@ -2930,6 +2932,12 @@ class Radtran:
         nwavelengths_per_chunk=10_000,
         exclude_mol=None,
     ):
+        """Compute a spectrum on the selected wavelength grid.
+
+        For resampled opacities, `nwavelengths_per_chunk` controls the chunk
+        width and `None` uses the full selected grid. Correlated-k opacities
+        always use the full selected grid in one chunk.
+        """
 
         if calculation not in ['thermal', 'reflected', 'transmission']:
             raise ValueError(
