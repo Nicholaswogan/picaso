@@ -110,6 +110,14 @@ class ThermalWorkspace:
 
 ThermalWorkspaceType = ThermalWorkspace.class_type.instance_type
 
+# Below this depth the cubic expansion in layer optical depth has a
+# truncation error of order (2 * dtau)**3 times the layer's source change.
+_THIN_THERMAL_DEPTH = 1.0e-5
+_TRANSPARENT_SOFT_BOUNDARY = (
+    "Thermal soft lower boundary requires a nonzero bottom-layer optical "
+    "depth when its endpoint temperatures differ."
+)
+
 @nb.experimental.jitclass
 class ThermalResult:
 
@@ -199,9 +207,15 @@ def get_thermal_1d(
 
     self._ensure(nlevel)
 
+    nlayer = nlevel - 1
+    needs_bottom_slope = not hard_surface and tlevel[nlayer] != tlevel[nlayer - 1]
+    invalid_bottom_count = 0
     for iw in nb.prange(nwavelengths_in_chunk):
         flux_iw = 0.0
         for igauss in range(ngauss_ck):
+            if needs_bottom_slope and dtau[iw, igauss, nlayer - 1] == 0.0:
+                invalid_bottom_count += 1
+                continue
             flux_iw += ck_weights[igauss] * get_thermal_1d_w(
                 self.workspace[nb.get_thread_id()],
                 nlevel,
@@ -220,6 +234,101 @@ def get_thermal_1d(
                 hard_surface,
             )
         flux[iw] = flux_iw
+
+    if invalid_bottom_count:
+        raise ValueError(_TRANSPARENT_SOFT_BOUNDARY)
+
+
+@nb.njit(cache=True)
+def _thin_thermal_coefficients(depth, sum_rate, diff_rate, bb_top, bb_change,
+                               flux_sum, flux_diff):
+    """Cubic two-stream solution in fractional layer depth.
+
+    For S = F+ + F- and D = F+ - F-, Toon thermal closure gives
+    dS/dtau = sum_rate * D and dD/dtau = diff_rate * (S - 2*pi*B).
+    B is linear in fractional layer depth. Expanding in that coordinate
+    keeps the Planck change finite even when the optical-depth slope diverges.
+    """
+    sum_step = depth * sum_rate
+    diff_step = depth * diff_rate
+    sum1 = sum_step * flux_diff
+    diff1 = diff_step * (flux_sum - 2.0 * np.pi * bb_top)
+    sum2 = 0.5 * sum_step * diff1
+    diff2 = 0.5 * diff_step * (sum1 - 2.0 * np.pi * bb_change)
+    sum3 = sum_step * diff2 / 3.0
+    diff3 = diff_step * sum2 / 3.0
+    return sum1, diff1, sum2, diff2, sum3, diff3
+
+
+@nb.njit(cache=True)
+def _thermal_attenuation_moments(x):
+    """Integrals of x * exp(-x*t) * t**k on [0, 1], for k = 0 through 3."""
+    transmission = np.exp(-x)
+    moment0 = -np.expm1(-x)
+    if x >= 1.0:
+        moment1 = moment0 / x - transmission
+        moment2 = 2.0 * moment1 / x - transmission
+        moment3 = 3.0 * moment2 / x - transmission
+    else:
+        # Integration by parts cancels near x = 0. Integrate the series there.
+        term = x
+        moment1 = term / 2.0
+        moment2 = term / 3.0
+        moment3 = term / 4.0
+        terms = 5 if x < 1.0e-3 else 18
+        for k in range(1, terms):
+            term *= -x / k
+            moment1 += term / (k + 2.0)
+            moment2 += term / (k + 3.0)
+            moment3 += term / (k + 4.0)
+    return transmission, moment0, moment1, moment2, moment3
+
+
+@nb.njit(cache=True)
+def _fill_thin_thermal_source(wrk, layer, depth):
+    """Store the angular source polynomial in the existing source buffers."""
+    sum_rate = wrk.g1[layer] + wrk.g2[layer]
+    diff_rate = wrk.g1[layer] - wrk.g2[layer]
+    # This layer's particular solution is zero at the top.
+    flux_sum = (1.0 + wrk.gama[layer]) * (wrk.positive[layer] + wrk.negative[layer])
+    flux_diff = (1.0 - wrk.gama[layer]) * (wrk.positive[layer] - wrk.negative[layer])
+    bb_top = wrk.bb[layer]
+    bb_change = wrk.bb[layer + 1] - bb_top
+    sum1, diff1, sum2, diff2, sum3, diff3 = _thin_thermal_coefficients(
+        depth, sum_rate, diff_rate, bb_top, bb_change, flux_sum, flux_diff
+    )
+
+    # The upward angular source is (2 - g1)*F+ + g2*F- + pi*(g1-g2)*B.
+    sum_weight = 1.0 - 0.5 * diff_rate
+    diff_weight = 1.0 - 0.5 * sum_rate
+    wrk.c_plus_up[layer] = sum_weight * flux_sum + diff_weight * flux_diff + np.pi * diff_rate * bb_top
+    wrk.c_minus_up[layer] = sum_weight * sum1 + diff_weight * diff1 + np.pi * diff_rate * bb_change
+    wrk.c_plus_down[layer] = sum_weight * sum2 + diff_weight * diff2
+    wrk.c_minus_down[layer] = sum_weight * sum3 + diff_weight * diff3
+
+
+@nb.njit(cache=True)
+def _thermal_through_thin_layer(wrk, layer, depth, u1, start, flux_below):
+    """Integrate the angular source from a fractional layer depth to the bottom."""
+    if depth == 0.0:
+        return flux_below
+
+    source0 = wrk.c_plus_up[layer]
+    source1 = wrk.c_minus_up[layer]
+    source2 = wrk.c_plus_down[layer]
+    source3 = wrk.c_minus_down[layer]
+
+    # Shift and rescale the polynomial to the integration interval.
+    length = 1.0 - start
+    transmission, m0, m1, m2, m3 = _thermal_attenuation_moments(length * depth / u1)
+    return (
+        flux_below * transmission
+        + m0 * (source0 + start * (source1 + start * (source2 + start * source3)))
+        + m1 * length * (source1 + start * (2.0 * source2 + 3.0 * start * source3))
+        + m2 * length**2 * (source2 + 3.0 * start * source3)
+        + m3 * length**3 * source3
+    )
+
 
 @nb.njit
 def get_thermal_1d_w(
@@ -272,15 +381,19 @@ def get_thermal_1d_w(
 
     _fill_blackbody_column(tlevel, wno, bb)
 
-    for i in range(nlayer):
-        b1[i] = (bb[i + 1] - bb[i]) / dtau[i]
+    if not hard_surface and dtau[nlayer - 1] == 0.0 and tlevel[nlayer] != tlevel[nlayer - 1]:
+        raise ValueError(_TRANSPARENT_SOFT_BOUNDARY)
 
     for i in range(nlayer):
         g1[i] = 2.0 - w0[i] * (1.0 + cosb[i])
         g2[i] = w0[i] * (1.0 - cosb[i])
 
     for i in range(nlayer):
-        if g2[i] == 0.0:
+        if dtau[i] == 0.0:
+            # An identity layer can use any nonsingular homogeneous basis.
+            lamda_i = 0.0
+            gama[i] = 0.0
+        elif g2[i] == 0.0:
             lamda_i = g1[i]
             gama[i] = 0.0
         else:
@@ -294,6 +407,27 @@ def get_thermal_1d_w(
         exptrm_minus[i] = 1.0 / exptrm_positive[i]
 
     for i in range(nlayer):
+        depth = dtau[i]
+        if 0.0 <= depth <= _THIN_THERMAL_DEPTH:
+            c_plus_up[i] = 0.0
+            c_minus_up[i] = 0.0
+            if depth == 0.0:
+                c_plus_down[i] = 0.0
+                c_minus_down[i] = 0.0
+            else:
+                # Anchor the particular solution at zero at the top to keep
+                # the boundary terms finite as the layer becomes transparent.
+                sum1, diff1, sum2, diff2, sum3, diff3 = _thin_thermal_coefficients(
+                    depth, g1[i] + g2[i], g1[i] - g2[i], bb[i], bb[i + 1] - bb[i],
+                    0.0, 0.0,
+                )
+                flux_sum = sum1 + sum2 + sum3
+                flux_diff = diff1 + diff2 + diff3
+                c_plus_down[i] = 0.5 * (flux_sum + flux_diff)
+                c_minus_down[i] = 0.5 * (flux_sum - flux_diff)
+            continue
+
+        b1[i] = (bb[i + 1] - bb[i]) / depth
         inv_sum = 1.0 / (g1[i] + g2[i])
         c_plus_up[i] = twopi * mu1 * (bb[i] + b1[i] * inv_sum)
         c_minus_up[i] = twopi * mu1 * (bb[i] - b1[i] * inv_sum)
@@ -301,12 +435,15 @@ def get_thermal_1d_w(
         c_minus_down[i] = twopi * mu1 * (bb[i] + b1[i] * dtau[i] - b1[i] * inv_sum)
 
     tau_top = dtau[0] * plevel[0] / (plevel[1] - plevel[0])
-    b_top = (1.0 - np.exp(-tau_top / mu1)) * bb[0] * np.pi
+    b_top = -np.expm1(-tau_top / mu1) * bb[0] * np.pi
+    bottom_slope = 0.0
     if hard_surface:
         emissivity = 1.0 - surf_reflect
         b_surface = emissivity * bb[nlayer] * np.pi
     else:
-        b_surface = (bb[nlayer] + b1[nlayer - 1] * mu1) * np.pi
+        if dtau[nlayer - 1] != 0.0:
+            bottom_slope = (bb[nlayer] - bb[nlayer - 1]) / dtau[nlayer - 1]
+        b_surface = (bb[nlayer] + bottom_slope * mu1) * np.pi
 
     setup_tri_diag_inplace(
         A,
@@ -332,6 +469,10 @@ def get_thermal_1d_w(
         negative[i] = D[2 * i] - D[2 * i + 1]
 
     for i in range(nlayer):
+        if 0.0 <= dtau[i] <= _THIN_THERMAL_DEPTH:
+            if dtau[i] > 0.0:
+                _fill_thin_thermal_source(wrk, i, dtau[i])
+            continue
         gcoef[i] = (1.0 / mu1 - lamda[i]) * positive[i]
         hcoef[i] = gama[i] * (lamda[i] + 1.0 / mu1) * negative[i]
         alpha1[i] = twopi * (bb[i] + b1[i] * (1.0 / (g1[i] + g2[i]) - mu1))
@@ -347,10 +488,15 @@ def get_thermal_1d_w(
             if hard_surface:
                 flux_plus[nlayer] = (1.0 - surf_reflect) * bb[nlayer] * twopi
             else:
-                flux_plus[nlayer] = (bb[nlayer] + b1[nlayer - 1] * u1) * twopi
+                flux_plus[nlayer] = (bb[nlayer] + bottom_slope * u1) * twopi
 
             # The midpoint expression below needs flux at the bottom of layer 0.
             for ibot in range(nlayer - 1, 0, -1):
+                if 0.0 <= dtau[ibot] <= _THIN_THERMAL_DEPTH:
+                    flux_plus[ibot] = _thermal_through_thin_layer(
+                        wrk, ibot, dtau[ibot], u1, 0.0, flux_plus[ibot + 1],
+                    )
+                    continue
                 exptrm_angle = np.exp(-dtau[ibot] / u1)
 
                 flux_plus[ibot] = (
@@ -360,6 +506,13 @@ def get_thermal_1d_w(
                     + alpha1[ibot] * (1.0 - exptrm_angle)
                     + alpha2[ibot] * (u1 - (dtau[ibot] + u1) * exptrm_angle)
                 )
+
+            if 0.0 <= dtau[0] <= _THIN_THERMAL_DEPTH:
+                flux_at_top = _thermal_through_thin_layer(
+                    wrk, 0, dtau[0], u1, 0.5, flux_plus[1],
+                )
+                thermal_sum += flux_at_top * gweight[ng] * tweight[nt]
+                continue
 
             exptrm_angle_mdpt = np.exp(-0.5 * dtau[0] / u1)
 

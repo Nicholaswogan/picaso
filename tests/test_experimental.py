@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import astropy.units as u
+from scipy.linalg import expm
 
 # Get the root of the repo and prepend to path.
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -92,13 +93,16 @@ def _call_legacy(case, hard_surface):
     return disco.compress_thermal(case["nwno"], flux_at_top, gweight, tweight)
 
 
-def _call_experimental(case, hard_surface):
+def _call_experimental(case, hard_surface, compiled=False):
     _, gweight, _, tweight = disco.get_angles_3d(case["numg"], case["numt"])
     solver = experimental_fluxes.ThermalSolver()
     flux = np.full(case["nwno"], np.nan, dtype=np.float64)
     ck_weights = np.array([1.0], dtype=np.float64)
 
-    experimental_fluxes.get_thermal_1d.py_func(
+    solve = experimental_fluxes.get_thermal_1d
+    if not compiled:
+        solve = solve.py_func
+    solve(
         solver,
         case["nlevel"],
         case["nwno"],
@@ -397,6 +401,127 @@ def test_experimental_thermal_toa_parity(hard_surface):
 
     assert actual.shape == (case["nwno"],)
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def _thermal_matrix_exponential_reference(case, hard_surface):
+    """Independent solution of the thermal ODE on a small, optically thin column."""
+    _, gweight, _, tweight = disco.get_angles_3d(case["numg"], case["numt"])
+    thermal = np.empty(case["nwno"])
+    for iw, wno in enumerate(case["wno"]):
+        bb = fluxes.blackbody(case["tlevel"], 1.0 / wno)[:, 0]
+        depths = case["dtau"][iw]
+        reflect = case["surf_reflect"][iw]
+        surface = (1.0 - reflect) * bb[-1]
+        bottom_slope = 0.0
+        if not hard_surface:
+            if depths[-1] > 0:
+                bottom_slope = (bb[-1] - bb[-2]) / depths[-1]
+            surface = bb[-1] + 0.5 * bottom_slope
+        p = case["plevel"]
+        down_at_top = -np.expm1(-2 * depths[0] * p[0] / (p[1] - p[0])) * np.pi * bb[0]
+
+        # Propagate the two-stream system on fractional layer depth, carrying
+        # B and its constant fractional-depth derivative as extra state.
+        matrices = []
+        transforms = []
+        sources = []
+        full_transform = np.eye(2)
+        full_source = np.zeros(2)
+        for i, depth in enumerate(depths):
+            w0 = case["w0"][iw, i]
+            cosb = case["cosb"][iw, i]
+            g1, g2 = 2 - w0 * (1 + cosb), w0 * (1 - cosb)
+            q = np.pi * (g1 - g2)
+            matrix = depth * np.array([
+                [g1, -g2, -q, 0],
+                [g2, -g1, q, 0],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ])
+            matrix[2, 3] = 1.0
+            transfer = expm(matrix)
+            transform = transfer[:2, :2]
+            source = transfer[:2, 2:] @ [bb[i], bb[i + 1] - bb[i]]
+            full_transform = transform @ full_transform
+            full_source = transform @ full_source + source
+            matrices.append((matrix, g1, g2, q))
+            transforms.append(transform)
+            sources.append(source)
+
+        boundary = np.array([1, -reflect])
+        bottom_row = boundary @ full_transform
+        top_up = (np.pi * surface - boundary @ full_source - bottom_row[1] * down_at_top) / bottom_row[0]
+        two_stream = np.array([top_up, down_at_top])
+        interfaces = []
+        for transform, source in zip(transforms, sources):
+            two_stream = transform @ two_stream + source
+            interfaces.append(two_stream)
+
+        angles = np.empty((case["numg"], case["numt"]))
+        for (ng, nt), mu in np.ndenumerate(case["ubar1"]):
+            intensity = 2 * np.pi * (surface if hard_surface else bb[-1] + mu * bottom_slope)
+            for i in range(len(depths) - 1, -1, -1):
+                matrix, g1, g2, q = matrices[i]
+                angular = np.zeros((5, 5))
+                angular[:4, :4] = matrix
+                angular[4] = depths[i] / mu * np.array([g1 - 2, -g2, -q, 0, 1])
+                state = [*interfaces[i], bb[i + 1], bb[i + 1] - bb[i], intensity]
+                fraction = 0.5 if i == 0 else 1.0
+                intensity = expm(-fraction * angular)[4] @ state
+            angles[ng, nt] = intensity
+        thermal[iw] = disco.compress_thermal(1, angles[:, :, None], gweight, tweight)[0]
+    return thermal
+
+
+@pytest.mark.parametrize("layer", [0, 1, 2])
+def test_experimental_thermal_thin_layer(layer):
+    case = _make_thermal_case()
+    case["dtau"][:, layer] = [1.01e-5, 1.0e-5, 1.0e-10, 1.0e-14, 0.0]
+    expected = _thermal_matrix_exponential_reference(case, hard_surface=True)
+
+    actual = _call_experimental(case, hard_surface=True)
+
+    np.testing.assert_allclose(actual, expected, rtol=2e-11)
+
+
+def test_experimental_thermal_fully_transparent():
+    case = _make_thermal_case()
+    case["dtau"][:] = 0.0
+    _, gweight, _, tweight = disco.get_angles_3d(case["numg"], case["numt"])
+    blackbody = fluxes.blackbody(case["tlevel"], 1.0 / case["wno"])[-1]
+    expected = (1.0 - case["surf_reflect"]) * blackbody * gweight.sum() * tweight.sum()
+
+    actual = _call_experimental(case, hard_surface=True, compiled=True)
+
+    np.testing.assert_allclose(actual, expected, rtol=1e-13)
+
+
+def test_experimental_thermal_thin_column_at_grazing_angles():
+    case = _make_thermal_case()
+    case["dtau"][:] = 1.0e-5
+    case["w0"][:] = 1.0 - 1.0e-8
+    case["ubar1"][:] = [[1.0e-6, 5.0e-6], [9.0e-6, 0.5]]
+    expected = _thermal_matrix_exponential_reference(case, hard_surface=True)
+
+    actual = _call_experimental(case, hard_surface=True)
+
+    np.testing.assert_allclose(actual, expected, rtol=1e-12)
+
+
+def test_experimental_thermal_soft_boundary_with_transparent_layer():
+    case = _make_thermal_case()
+    case["dtau"][:, 1] = 0.0
+    case["dtau"][0, -1] = 1.0e-10
+    expected = _thermal_matrix_exponential_reference(case, hard_surface=False)
+    np.testing.assert_allclose(_call_experimental(case, hard_surface=False), expected, rtol=1e-12)
+
+    case["dtau"][1, -1] = 0.0
+    with pytest.raises(ValueError, match="soft lower boundary"):
+        _call_experimental(case, hard_surface=False, compiled=True)
+
+    case["tlevel"][-1] = case["tlevel"][-2]
+    expected = _thermal_matrix_exponential_reference(case, hard_surface=False)
+    np.testing.assert_allclose(_call_experimental(case, hard_surface=False), expected, rtol=1e-12)
 
 
 def test_get_weights_parity():
