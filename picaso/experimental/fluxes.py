@@ -328,6 +328,8 @@ def get_thermal_1d_w(
         alpha1[i] = twopi * (bb[i] + b1[i] * (1.0 / (g1[i] + g2[i]) - mu1))
         alpha2[i] = twopi * b1[i]
 
+    exptrm_positive_mdpt = np.exp(0.5 * exptrm[0])
+    exptrm_minus_mdpt = 1.0 / exptrm_positive_mdpt
     thermal_sum = 0.0
     for nt in range(numt):
         for ng in range(numg):
@@ -338,7 +340,8 @@ def get_thermal_1d_w(
             else:
                 flux_plus[nlayer] = (bb[nlayer] + b1[nlayer - 1] * u1) * twopi
 
-            for ibot in range(nlayer - 1, -1, -1):
+            # The midpoint expression below needs flux at the bottom of layer 0.
+            for ibot in range(nlayer - 1, 0, -1):
                 exptrm_angle = np.exp(-dtau[ibot] / u1)
 
                 flux_plus[ibot] = (
@@ -350,8 +353,6 @@ def get_thermal_1d_w(
                 )
 
             exptrm_angle_mdpt = np.exp(-0.5 * dtau[0] / u1)
-            exptrm_positive_mdpt = np.exp(0.5 * exptrm[0])
-            exptrm_minus_mdpt = 1.0 / exptrm_positive_mdpt
 
             flux_at_top = (
                 flux_plus[1] * exptrm_angle_mdpt
@@ -368,6 +369,63 @@ def get_thermal_1d_w(
         sym_fac = 1.0 / (2.0 * np.pi)
 
     return thermal_sum * sym_fac
+
+
+@nb.njit(cache=True)
+def _setup_reflected_rhs_inplace(
+    rhs,
+    nlayer,
+    c_plus_up,
+    c_minus_up,
+    c_plus_down,
+    c_minus_down,
+    b_top,
+    b_surface,
+    surf_reflect,
+    gama,
+    exptrm_positive,
+    exptrm_minus,
+):
+    """Rebuild the incident-angle terms of the Toon system after factoring."""
+    rhs[0] = b_top - c_minus_up[0]
+    for k in range(nlayer - 1):
+        e1 = exptrm_positive[k] + gama[k] * exptrm_minus[k]
+        e3 = gama[k] * exptrm_positive[k] + exptrm_minus[k]
+        g = gama[k + 1]
+        delta_plus = c_plus_up[k + 1] - c_plus_down[k]
+        delta_minus = c_minus_down[k] - c_minus_up[k + 1]
+        rhs[2 * k + 1] = (g - 1.0) * delta_plus + (1.0 - g) * delta_minus
+        rhs[2 * k + 2] = e3 * delta_plus + e1 * delta_minus
+
+    rhs[2 * nlayer - 1] = b_surface - c_plus_down[nlayer - 1] + surf_reflect * c_minus_down[nlayer - 1]
+
+
+@nb.njit(cache=True)
+def _factor_tri_diag_inplace(l, a, b, c):
+    """Factor a tridiagonal matrix for reuse across right-hand sides.
+
+    Overwrite the interior entries of b with inverse pivots, keep the
+    first and last pivots as divisors, and normalize c for back substitution.
+    """
+    c[0] = c[0] / b[0]
+    for i in range(1, l - 1):
+        inv_denom = 1.0 / (b[i] - a[i] * c[i - 1])
+        b[i] = inv_denom
+        c[i] = c[i] * inv_denom
+    if l > 1:
+        b[l - 1] = b[l - 1] - a[l - 1] * c[l - 2]
+
+
+@nb.njit(cache=True)
+def _solve_factored_tri_diag_inplace(l, a, b, c, d):
+    """Overwrite d with the solution using factors from _factor_tri_diag_inplace."""
+    d[0] = d[0] / b[0]
+    for i in range(1, l - 1):
+        d[i] = (d[i] - a[i] * d[i - 1]) * b[i]
+    if l > 1:
+        d[l - 1] = (d[l - 1] - a[l - 1] * d[l - 2]) / b[l - 1]
+        for i in range(l - 2, -1, -1):
+            d[i] = d[i] - c[i] * d[i + 1]
 
 
 @nb.experimental.jitclass
@@ -705,6 +763,7 @@ def get_reflected_1d_w(
                 for i in range(nlayer):
                     g3[i] = 0.5 * (1.0 - sq3 * ftau_cld[i] * cosb[i] * u0)
 
+            exp_up = np.exp(-tau[0] / u0)
             for i in range(nlayer):
                 g4 = 1.0 - g3[i]
                 denom = lamda[i] * lamda[i] - inv_u0_sq
@@ -712,32 +771,51 @@ def get_reflected_1d_w(
                 a_minus[i] = f0pi_w * w0_iw * (g4 * (g1[i] + inv_u0) + g2[i] * g3[i]) / denom
                 a_plus[i] = f0pi_w * w0_iw * (g3[i] * (g1[i] - inv_u0) + g2[i] * g4) / denom
 
-                exp_up = np.exp(-tau[i] / u0)
                 exp_down = np.exp(-tau[i + 1] / u0)
                 c_minus_up[i] = a_minus[i] * exp_up
                 c_plus_up[i] = a_plus[i] * exp_up
                 c_minus_down[i] = a_minus[i] * exp_down
                 c_plus_down[i] = a_plus[i] * exp_down
+                exp_up = exp_down
 
             b_surface = surf_reflect_w * u0 * f0pi_w * np.exp(-tau[nlevel - 1] * inv_u0)
-            setup_tri_diag_inplace(
-                A,
-                B,
-                C,
-                D,
-                nlayer,
-                c_plus_up,
-                c_minus_up,
-                c_plus_down,
-                c_minus_down,
-                b_top,
-                b_surface,
-                surf_reflect_w,
-                gama,
-                exptrm_positive,
-                exptrm_minus,
-            )
-            tri_diag_solve_inplace(2 * nlayer, A, B, C, D)
+            # The matrix depends on the optical properties. Only its RHS
+            # changes with the incident beam angle.
+            if nt == 0 and ng == 0:
+                setup_tri_diag_inplace(
+                    A,
+                    B,
+                    C,
+                    D,
+                    nlayer,
+                    c_plus_up,
+                    c_minus_up,
+                    c_plus_down,
+                    c_minus_down,
+                    b_top,
+                    b_surface,
+                    surf_reflect_w,
+                    gama,
+                    exptrm_positive,
+                    exptrm_minus,
+                )
+                _factor_tri_diag_inplace(2 * nlayer, A, B, C)
+            else:
+                _setup_reflected_rhs_inplace(
+                    D,
+                    nlayer,
+                    c_plus_up,
+                    c_minus_up,
+                    c_plus_down,
+                    c_minus_down,
+                    b_top,
+                    b_surface,
+                    surf_reflect_w,
+                    gama,
+                    exptrm_positive,
+                    exptrm_minus,
+                )
+            _solve_factored_tri_diag_inplace(2 * nlayer, A, B, C, D)
 
             for i in range(nlayer):
                 positive[i] = D[2 * i] + D[2 * i + 1]
