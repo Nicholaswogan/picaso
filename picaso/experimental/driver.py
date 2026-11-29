@@ -2765,7 +2765,7 @@ class Radtran:
             self.phase.tweight,
             self.opacities_result.wavelength_um[:chunk_width],
             self.opacities_result.dtau[:chunk_width, :, :],
-            self.opacities_result.w0[:chunk_width, :, :],
+            self.opacities_result.w0_no_raman[:chunk_width, :, :],
             self.opacities_result.cosb[:chunk_width, :, :],
             self.atmosphere.level_temperatures,
             self.atmosphere.level_pressures_cgs,
