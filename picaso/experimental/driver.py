@@ -2936,6 +2936,9 @@ class Radtran:
     ):
         """Compute a spectrum on the selected wavelength grid.
 
+        The returned arrays are independent of the solver's reusable buffers
+        and remain valid across subsequent calls.
+
         For resampled opacities, `nwavelengths_per_chunk` controls the chunk
         width and `None` uses the full selected grid. Correlated-k opacities
         always use the full selected grid in one chunk.
@@ -2995,4 +2998,4 @@ class Radtran:
         # Do any needed post-processing
         self._post_process(calculation)
 
-        return self._get_result(calculation)
+        return self._get_result(calculation)._snapshot()

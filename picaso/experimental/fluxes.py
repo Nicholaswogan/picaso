@@ -119,8 +119,8 @@ class ThermalResult:
     thermal: nb.float64[:] # Disk-integrated TOA flux in CGS units
     fpfs: nb.float64[:] 
 
-    def __init__(self):
-        self._allocate(0)
+    def __init__(self, nwavelengths=0):
+        self._allocate(nwavelengths)
 
     def _allocate(self, nwavelengths):
         self.nwavelengths = nwavelengths
@@ -132,6 +132,15 @@ class ThermalResult:
     def _ensure(self, nwavelengths):
         if nwavelengths != self.nwavelengths:
             self._allocate(nwavelengths)
+
+    def _snapshot(self):
+        result = ThermalResult(self.nwavelengths)
+        result.wavelength_um[:] = self.wavelength_um
+        result.bin_edges[:] = self.bin_edges
+        result.thermal[:] = self.thermal
+        result.fpfs[:] = self.fpfs
+        return result
+
 
 @nb.experimental.jitclass
 class ThermalSolver:
@@ -502,8 +511,8 @@ class ReflectedResult:
     albedo: nb.float64[:]
     fpfs: nb.float64[:]
 
-    def __init__(self):
-        self._allocate(0)
+    def __init__(self, nwavelengths=0):
+        self._allocate(nwavelengths)
 
     def _allocate(self, nwavelengths):
         self.nwavelengths = nwavelengths
@@ -515,6 +524,14 @@ class ReflectedResult:
     def _ensure(self, nwavelengths):
         if nwavelengths != self.nwavelengths:
             self._allocate(nwavelengths)
+
+    def _snapshot(self):
+        result = ReflectedResult(self.nwavelengths)
+        result.wavelength_um[:] = self.wavelength_um
+        result.bin_edges[:] = self.bin_edges
+        result.albedo[:] = self.albedo
+        result.fpfs[:] = self.fpfs
+        return result
 
 
 @nb.experimental.jitclass
@@ -875,8 +892,8 @@ class TransmissionResult:
     bin_edges: nb.float64[:,:]
     rprs2: nb.float64[:]
 
-    def __init__(self):
-        self._allocate(0)
+    def __init__(self, nwavelengths=0):
+        self._allocate(nwavelengths)
 
     def _allocate(self, nwavelengths):
         self.nwavelengths = nwavelengths
@@ -887,6 +904,13 @@ class TransmissionResult:
     def _ensure(self, nwavelengths):
         if nwavelengths != self.nwavelengths:
             self._allocate(nwavelengths)
+
+    def _snapshot(self):
+        result = TransmissionResult(self.nwavelengths)
+        result.wavelength_um[:] = self.wavelength_um
+        result.bin_edges[:] = self.bin_edges
+        result.rprs2[:] = self.rprs2
+        return result
 
 
 @nb.njit
