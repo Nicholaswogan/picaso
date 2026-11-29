@@ -5,6 +5,7 @@ jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 
 from picaso.experimental_jax import Radtran
+from picaso.experimental_jax import opacities
 
 
 def _spectrum(model, pressure, temperature, mixing):
@@ -14,9 +15,10 @@ def _spectrum(model, pressure, temperature, mixing):
     )[1]
 
 
-def test_transparent_atmosphere_returns_surface_depth(opacity_file, atmosphere):
+@pytest.mark.parametrize("mode", ["resident", "streamed"])
+def test_transparent_atmosphere_returns_surface_depth(opacity_file, atmosphere, mode):
     model = Radtran(opacity_file(empty=True), ["N2", "CO2"], [28., 44.],
-                    tile_size=3, include_rayleigh=False)
+                    tile_size=3, include_rayleigh=False, opacity_mode=mode)
     actual = _spectrum(model, *atmosphere)
     assert actual.dtype == jnp.float64
     np.testing.assert_allclose(actual, np.full(7, (6.4e8 / 7e10)**2), rtol=1e-14)
@@ -68,6 +70,30 @@ def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage):
     expected_updated = _spectrum(resident, pressure, temperature + 10, mixing)
     np.testing.assert_allclose(updated, expected_updated, rtol=2e-13)
     np.testing.assert_allclose(actual, expected, rtol=2e-13)
+
+
+def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeypatch):
+    reads = []
+    read = opacities._read_packed_tables
+
+    def record(file, tables, out, rows, start, count):
+        reads.append((tuple(rows), start, count))
+        return read(file, tables, out, rows, start, count)
+
+    monkeypatch.setattr(opacities, "_read_packed_tables", record)
+    args = (opacity_file(), ["N2", "CO2"], [28., 44.])
+    resident = Radtran(*args, tile_size=3)
+    streamed = Radtran(*args, tile_size=3, opacity_mode="streamed")
+    pressure, temperature, mixing = atmosphere
+    # All layers lie beyond the upper temperature grid edge.
+    hot = np.full_like(temperature, 400.0)
+    np.testing.assert_allclose(_spectrum(streamed, pressure, hot, mixing),
+                               _spectrum(resident, pressure, hot, mixing), rtol=2e-13)
+    assert reads == [
+        ((2, 5, 8), 0, 3), ((1,), 0, 3),
+        ((2, 5, 8), 3, 3), ((1,), 3, 3),
+        ((2, 5, 8), 6, 1), ((1,), 6, 1),
+    ]
 
 
 def test_streamed_spectrum_reports_transform_boundary(opacity_file, atmosphere):

@@ -105,29 +105,36 @@ def _bracket(grid, values):
 
 
 def prepare_interpolation(axes, atmosphere):
-    return (
-        _bracket(axes.pressure_log10, jnp.log10(atmosphere.layer_pressure * 1e-6)),
-        _bracket(axes.temperature, atmosphere.layer_temperature),
-        _bracket(axes.continuum_temperature, atmosphere.layer_temperature)
-        if axes.continuum_primary.size else None,
-    )
+    molecular, continuum = None, None
+    if axes.molecular_species.size:
+        p0, p1, wp = _bracket(axes.pressure_log10, jnp.log10(atmosphere.layer_pressure * 1e-6))
+        t0, t1, wt = _bracket(axes.temperature, atmosphere.layer_temperature)
+        rows = (jnp.stack((p0, p1))[:, None, :] * axes.temperature.size
+                + jnp.stack((t0, t1))[None, :, :])
+        molecular = rows, wp, wt
+    if axes.continuum_primary.size:
+        t0, t1, wt = _bracket(axes.continuum_temperature, atmosphere.layer_temperature)
+        continuum = jnp.stack((t0, t1)), wt
+    return molecular, continuum
 
 
 def opacity_tile(tables, axes, atmosphere, interpolation, start, width):
     """Interpolate one tile of decoded log10 opacities and form vertical depth."""
-    (p0, p1, wp), (t0, t1, wt), continuum_interp = interpolation
+    molecular_interp, continuum_interp = interpolation
     rayleigh = lax.dynamic_slice_in_dim(tables.rayleigh, start, width, axis=-1)
     tau = rayleigh.T @ atmosphere.species_column
 
     def add_molecular(i, tau):
+        rows, wp, wt = molecular_interp
         table = lax.dynamic_slice_in_dim(tables.molecular[i], start, width, axis=-1)
-        at_t0 = (1.0 - wp[:, None]) * table[p0, t0] + wp[:, None] * table[p1, t0]
-        at_t1 = (1.0 - wp[:, None]) * table[p0, t1] + wp[:, None] * table[p1, t1]
+        table = table.reshape(-1, width)
+        at_t0 = (1.0 - wp[:, None]) * table[rows[0, 0]] + wp[:, None] * table[rows[1, 0]]
+        at_t1 = (1.0 - wp[:, None]) * table[rows[0, 1]] + wp[:, None] * table[rows[1, 1]]
         sigma = jnp.exp(_LOG10 * ((1.0 - wt[:, None]) * at_t0 + wt[:, None] * at_t1))
         return tau + sigma.T * atmosphere.species_column[axes.molecular_species[i]]
 
     def add_continuum(i, tau):
-        left, right, weight = continuum_interp
+        (left, right), weight = continuum_interp
         table = lax.dynamic_slice_in_dim(tables.continuum[i], start, width, axis=-1)
         sigma = jnp.exp(_LOG10 * ((1.0 - weight[:, None]) * table[left] + weight[:, None] * table[right]))
         primary = atmosphere.species_density[axes.continuum_primary[i]]

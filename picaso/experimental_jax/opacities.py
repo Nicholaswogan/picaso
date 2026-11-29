@@ -25,6 +25,34 @@ class OpacityTile(NamedTuple):
     rayleigh: np.ndarray
 
 
+def _compact_rows(rows, *weights):
+    """Return sorted source rows and the corresponding packed interpolation indices."""
+    rows = np.asarray(rows)
+    for axis, weight in enumerate(weights):
+        # At a grid endpoint, both indices can refer to the sole contributing row.
+        weight = np.asarray(weight)
+        low, high = np.moveaxis(rows, axis, 0)
+        rows = np.moveaxis(np.stack((np.where(weight == 1.0, high, low),
+                                     np.where(weight == 0.0, low, high))), 0, axis)
+    source, packed = np.unique(rows, return_inverse=True)
+    return source, packed.reshape(rows.shape).astype(np.int32)
+
+
+def select_opacity_rows(interpolation):
+    """Prepare the HDF5 row selection and remap interpolation once per atmosphere."""
+    selected, packed = [], []
+    for interp in interpolation:
+        if interp is None:
+            selected.append(np.empty(0, dtype=np.intp))
+            packed.append(None)
+        else:
+            rows, *weights = interp
+            source, indices = _compact_rows(rows, *weights)
+            selected.append(source)
+            packed.append((indices, *weights))
+    return tuple(selected), tuple(packed)
+
+
 def _axis(header, name, *, allow_empty=False):
     values = np.asarray(header[name], dtype=np.float64)
     if (values.ndim != 1 or (not values.size and not allow_empty)
@@ -56,11 +84,41 @@ def _describe_table(dataset, shape, storage, offset=0.0):
 def _read_table(file, table, source, destination, out):
     file[table.name].read_direct(out, source_sel=source, dest_sel=destination)
     decoded = out[destination]
+    _decode_table(table, decoded)
+    out[..., decoded.shape[-1]:] = -300.0
+
+
+def _decode_table(table, decoded):
     if table.scale != 1.0:
         decoded *= table.scale
     if table.offset:
         decoded += table.offset
-    out[..., decoded.shape[-1]:] = -300.0
+
+
+def _read_packed_tables(file, tables, out, rows, start, count):
+    if not tables:
+        return
+
+    first = file[tables[0].name]
+    source = first.id.get_space()
+    source.select_none()
+    # HDF5 visits this union of hyperslabs in row order, matching the packed indices.
+    for index in zip(*np.unravel_index(rows, first.shape[:-1])):
+        source.select_hyperslab(
+            (*index, start), (1,) * first.ndim, block=(1,) * len(index) + (count,),
+            op=h5py.h5s.SELECT_OR,
+        )
+    destination = h5py.h5s.create_simple(out.shape[1:])
+    destination.select_hyperslab((0, 0), (1, 1), block=(rows.size, count))
+    for table, values in zip(tables, out):
+        file[table.name].id.read(destination, source, values)
+        _decode_table(table, values[:rows.size, :count])
+        values[:rows.size, count:] = -300.0
+
+
+def _row_capacity(count, full_grid_size):
+    # Bucket shapes to amortize JAX compilation across changing atmospheres.
+    return min(1 << (count - 1).bit_length(), full_grid_size) if count else 0
 
 
 class ResampledOpacitySource:
@@ -167,6 +225,18 @@ class ResampledOpacitySource:
             np.empty((self._nspecies, width)),
         )
 
+    def allocate_packed(self, width, rows):
+        molecular, continuum = rows
+        return OpacityTile(
+            np.zeros((len(self._molecular), _row_capacity(
+                molecular.size, self.axes.pressure_log10.size * self.axes.temperature.size,
+            ), width)),
+            np.zeros((len(self._continuum), _row_capacity(
+                continuum.size, self.axes.continuum_temperature.size,
+            ), width)),
+            np.empty((self._nspecies, width)),
+        )
+
     def read(self, file, start, out):
         """Fill one buffer and return its valid wavelength count."""
         count = min(out.rayleigh.shape[-1], self.wavelength.size - start)
@@ -176,8 +246,18 @@ class ResampledOpacitySource:
             _read_table(file, table, source, destination, values)
         for table, values in zip(self._continuum, out.continuum):
             _read_table(file, table, source, destination, values)
-        out.rayleigh.fill(0.0)
-        for i, name in self._rayleigh_species:
-            self._rayleigh_sigma(name, self.wavelength[start:start + count], out.rayleigh[i, :count])
-            out.rayleigh[i, :count] /= _AVOGADRO
+        self._fill_rayleigh(start, count, out.rayleigh)
         return count
+
+    def read_packed(self, file, start, out, rows):
+        count = min(out.rayleigh.shape[-1], self.wavelength.size - start)
+        _read_packed_tables(file, self._molecular, out.molecular, rows[0], self._start + start, count)
+        _read_packed_tables(file, self._continuum, out.continuum, rows[1], self._start + start, count)
+        self._fill_rayleigh(start, count, out.rayleigh)
+        return count
+
+    def _fill_rayleigh(self, start, count, rayleigh):
+        rayleigh.fill(0.0)
+        for i, name in self._rayleigh_species:
+            self._rayleigh_sigma(name, self.wavelength[start:start + count], rayleigh[i, :count])
+            rayleigh[i, :count] /= _AVOGADRO

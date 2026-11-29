@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .opacities import ResampledOpacitySource
+from .opacities import ResampledOpacitySource, select_opacity_rows
 from .transmission import prepare_spectrum, resident_spectrum, transit_tile
 
 
@@ -83,12 +83,14 @@ class Radtran:
     def _streamed_spectrum(self, inputs):
         if any(isinstance(value, jax.core.Tracer) for value in inputs):
             raise TypeError("streamed spectra use host HDF5 I/O and require an eager call")
-        prepared = prepare_spectrum(self._axes, self._species_mu, *inputs)
-        tile = self._source.allocate(self._tile_size)
+        atmosphere, geometry, interpolation = prepare_spectrum(self._axes, self._species_mu, *inputs)
+        rows, packed = select_opacity_rows(interpolation)
+        prepared = atmosphere, geometry, jax.device_put(packed, self._cpu)
+        tile = self._source.allocate_packed(self._tile_size, rows)
         depth = np.empty(self.wavelength.shape, dtype=np.float64)
         with self._source.open() as file:
             for start in range(0, self.wavelength.size, self._tile_size):
-                count = self._source.read(file, start, tile)
+                count = self._source.read_packed(file, start, tile, rows)
                 result = transit_tile(jax.device_put(tile, self._cpu), self._axes,
                                       prepared, 0, self._tile_size)
                 # Synchronize before the next read overwrites the host tile.
