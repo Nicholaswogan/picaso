@@ -163,3 +163,11 @@ decoded to float64 log values at setup. The initial Rayleigh setup reuses the
 existing host implementation. For single-core benchmarks, pin the process to
 one logical core before importing JAX. Run the focused tests with
 `python -m pytest tests/experimental_jax`.
+
+Use `Radtran(..., opacity_mode="streamed")` to read the same HDF5 data one
+wavelength tile at a time. The file must remain available for each spectrum
+call. The streamed driver prepares the atmosphere once and reuses a tile
+buffer, including for the last partial tile. It computes Rayleigh cross
+sections per tile. This initial streamed mode runs eagerly, and caching and
+end-to-end streamed differentiation are later milestones. Use resident mode
+for transformations of `Radtran.spectrum` such as `jax.jit` and `jax.grad`.

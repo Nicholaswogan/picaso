@@ -104,58 +104,69 @@ def _bracket(grid, values):
     return left, right, weight
 
 
-def prepare_interpolation(grid, atmosphere):
+def prepare_interpolation(axes, atmosphere):
     return (
-        _bracket(grid.pressure_log10, jnp.log10(atmosphere.layer_pressure * 1e-6)),
-        _bracket(grid.temperature, atmosphere.layer_temperature),
-        _bracket(grid.continuum_temperature, atmosphere.layer_temperature)
-        if grid.continuum.shape[0] else None,
+        _bracket(axes.pressure_log10, jnp.log10(atmosphere.layer_pressure * 1e-6)),
+        _bracket(axes.temperature, atmosphere.layer_temperature),
+        _bracket(axes.continuum_temperature, atmosphere.layer_temperature)
+        if axes.continuum_primary.size else None,
     )
 
 
-def opacity_tile(grid, atmosphere, interpolation, start, width):
+def opacity_tile(tables, axes, atmosphere, interpolation, start, width):
     """Interpolate one tile of decoded log10 opacities and form vertical depth."""
     (p0, p1, wp), (t0, t1, wt), continuum_interp = interpolation
-    rayleigh = lax.dynamic_slice_in_dim(grid.rayleigh, start, width, axis=-1)
+    rayleigh = lax.dynamic_slice_in_dim(tables.rayleigh, start, width, axis=-1)
     tau = rayleigh.T @ atmosphere.species_column
 
     def add_molecular(i, tau):
-        table = lax.dynamic_slice_in_dim(grid.molecular[i], start, width, axis=-1)
+        table = lax.dynamic_slice_in_dim(tables.molecular[i], start, width, axis=-1)
         at_t0 = (1.0 - wp[:, None]) * table[p0, t0] + wp[:, None] * table[p1, t0]
         at_t1 = (1.0 - wp[:, None]) * table[p0, t1] + wp[:, None] * table[p1, t1]
         sigma = jnp.exp(_LOG10 * ((1.0 - wt[:, None]) * at_t0 + wt[:, None] * at_t1))
-        return tau + sigma.T * atmosphere.species_column[grid.molecular_species[i]]
+        return tau + sigma.T * atmosphere.species_column[axes.molecular_species[i]]
 
     def add_continuum(i, tau):
         left, right, weight = continuum_interp
-        table = lax.dynamic_slice_in_dim(grid.continuum[i], start, width, axis=-1)
+        table = lax.dynamic_slice_in_dim(tables.continuum[i], start, width, axis=-1)
         sigma = jnp.exp(_LOG10 * ((1.0 - weight[:, None]) * table[left] + weight[:, None] * table[right]))
-        primary = atmosphere.species_density[grid.continuum_primary[i]]
-        secondary = grid.continuum_secondary[i]
+        primary = atmosphere.species_density[axes.continuum_primary[i]]
+        secondary = axes.continuum_secondary[i]
         partner = jnp.where(secondary >= 0, atmosphere.species_density[secondary], 1.0)
         return tau + sigma.T * (primary * partner * atmosphere.layer_dz)
 
-    if grid.molecular.shape[0]:
-        tau = lax.fori_loop(0, grid.molecular.shape[0], add_molecular, tau)
-    if grid.continuum.shape[0]:
-        tau = lax.fori_loop(0, grid.continuum.shape[0], add_continuum, tau)
+    if tables.molecular.shape[0]:
+        tau = lax.fori_loop(0, tables.molecular.shape[0], add_molecular, tau)
+    if tables.continuum.shape[0]:
+        tau = lax.fori_loop(0, tables.continuum.shape[0], add_continuum, tau)
     return tau
 
 
-@partial(jax.jit, static_argnames=("tile_size",))
-def resident_spectrum(grid, species_mu, wavelength, pressure, temperature, mixing,
-                      radius, mass, star_radius, reference, tile_size):
+@jax.jit
+def prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
+                     radius, mass, star_radius, reference):
     atmosphere = prepare_atmosphere(pressure, temperature, mixing, species_mu,
                                     radius, mass, reference)
-    geometry = prepare_geometry(atmosphere, star_radius)
-    interpolation = prepare_interpolation(grid, atmosphere)
-    starts = jnp.arange(grid.rayleigh.shape[-1] // tile_size) * tile_size
+    return atmosphere, prepare_geometry(atmosphere, star_radius), prepare_interpolation(axes, atmosphere)
+
+
+@partial(jax.jit, static_argnames=("width",))
+def transit_tile(tables, axes, prepared, start, width):
+    atmosphere, geometry, interpolation = prepared
+    tau = opacity_tile(tables, axes, atmosphere, interpolation, start, width)
+    return solve_tile(tau, geometry)
+
+
+@partial(jax.jit, static_argnames=("tile_size",))
+def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperature,
+                      mixing, radius, mass, star_radius, reference, tile_size):
+    prepared = prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
+                                radius, mass, star_radius, reference)
+    starts = jnp.arange(tables.rayleigh.shape[-1] // tile_size) * tile_size
 
     @jax.checkpoint
     def compute(start):
-        tau = opacity_tile(grid, atmosphere, interpolation, start, tile_size)
-        return solve_tile(tau, geometry)
+        return transit_tile(tables, axes, prepared, start, tile_size)
 
     tiled = lax.map(compute, starts)
-    # Slice out the padding; it never contributes to the returned spectrum.
     return tiled.reshape(-1)[:wavelength.size]

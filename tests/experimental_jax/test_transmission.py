@@ -46,3 +46,32 @@ def test_tiles_batch_and_gradients_through_spectrum(opacity_file, atmosphere):
                  - objective(temperature - step * direction)) / (2 * step)
     assert np.isfinite(gradient).all() and abs(numerical) > 0
     np.testing.assert_allclose(gradient @ direction, numerical, rtol=1e-7, atol=1e-13)
+
+
+@pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
+def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage):
+    filename = opacity_file(storage)
+    args = (filename, ["N2", "CO2"], [28., 44.])
+    # Five wavelengths, starting inside the file and ending in a partial tile.
+    kwargs = dict(tile_size=2, wavelength_range=(0.75, 1.75))
+    resident = Radtran(*args, **kwargs)
+    streamed = Radtran(*args, **kwargs, opacity_mode="streamed")
+    expected = _spectrum(resident, *atmosphere)
+    actual = _spectrum(streamed, *atmosphere)
+
+    np.testing.assert_array_equal(streamed.wavelength, resident.wavelength)
+    assert actual.shape == (5,)
+    np.testing.assert_allclose(actual, expected, rtol=2e-13)
+
+    pressure, temperature, mixing = atmosphere
+    updated = _spectrum(streamed, pressure, temperature + 10, mixing)
+    expected_updated = _spectrum(resident, pressure, temperature + 10, mixing)
+    np.testing.assert_allclose(updated, expected_updated, rtol=2e-13)
+    np.testing.assert_allclose(actual, expected, rtol=2e-13)
+
+
+def test_streamed_spectrum_reports_transform_boundary(opacity_file, atmosphere):
+    model = Radtran(opacity_file(), ["N2", "CO2"], [28., 44.], opacity_mode="streamed")
+    pressure, temperature, mixing = atmosphere
+    with pytest.raises(TypeError, match="host HDF5 I/O"):
+        jax.jit(lambda t: _spectrum(model, pressure, t, mixing))(temperature)
