@@ -328,6 +328,8 @@ def get_thermal_1d_w(
         alpha1[i] = twopi * (bb[i] + b1[i] * (1.0 / (g1[i] + g2[i]) - mu1))
         alpha2[i] = twopi * b1[i]
 
+    exptrm_positive_mdpt = np.exp(0.5 * exptrm[0])
+    exptrm_minus_mdpt = 1.0 / exptrm_positive_mdpt
     thermal_sum = 0.0
     for nt in range(numt):
         for ng in range(numg):
@@ -338,7 +340,8 @@ def get_thermal_1d_w(
             else:
                 flux_plus[nlayer] = (bb[nlayer] + b1[nlayer - 1] * u1) * twopi
 
-            for ibot in range(nlayer - 1, -1, -1):
+            # The midpoint expression below needs flux at the bottom of layer 0.
+            for ibot in range(nlayer - 1, 0, -1):
                 exptrm_angle = np.exp(-dtau[ibot] / u1)
 
                 flux_plus[ibot] = (
@@ -350,8 +353,6 @@ def get_thermal_1d_w(
                 )
 
             exptrm_angle_mdpt = np.exp(-0.5 * dtau[0] / u1)
-            exptrm_positive_mdpt = np.exp(0.5 * exptrm[0])
-            exptrm_minus_mdpt = 1.0 / exptrm_positive_mdpt
 
             flux_at_top = (
                 flux_plus[1] * exptrm_angle_mdpt
