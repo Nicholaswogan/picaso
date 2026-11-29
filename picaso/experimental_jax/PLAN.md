@@ -136,3 +136,30 @@ Keep JAX tests under `tests/experimental_jax/`.
   compare both single-atmosphere latency and throughput over a shared sweep
   of batch sizes. Include peak VRAM and compare numerical accuracy on the
   matched workload alongside timing.
+
+## Running the first transit implementation
+
+Install the optional dependency with `python -m pip install -e '.[jax]'` and set
+`JAX_ENABLE_X64=1` before starting Python.
+
+```python
+from picaso.experimental_jax import Radtran
+
+rt = Radtran("opacities.h5", ["N2", "CO2"], [28.0, 44.0], tile_size=512)
+wavelength_um, transit_depth = rt.spectrum(
+    [0.01, 0.1, 1.0],
+    [230.0, 250.0, 275.0],
+    [[0.98, 0.98, 0.98], [0.02, 0.02, 0.02]],
+    planet_radius_cm=6.3781e8,
+    planet_mass_g=5.9722e27,
+    star_radius_cm=6.957e10,
+    reference_pressure_bar=1.0,
+)
+```
+
+This first implementation covers clear-sky transit with resampled molecular
+opacity, continua, and Rayleigh scattering. Resident opacity tables are
+decoded to float64 log values at setup. The initial Rayleigh setup reuses the
+existing host implementation. For single-core benchmarks, pin the process to
+one logical core before importing JAX. Run the focused tests with
+`python -m pytest tests/experimental_jax`.

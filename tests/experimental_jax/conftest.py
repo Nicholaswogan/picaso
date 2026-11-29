@@ -1,0 +1,69 @@
+import h5py
+import numpy as np
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def float64():
+    jax = pytest.importorskip("jax")
+    previous = jax.config.x64_enabled
+    jax.config.update("jax_enable_x64", True)
+    try:
+        yield
+    finally:
+        jax.config.update("jax_enable_x64", previous)
+
+
+@pytest.fixture
+def atmosphere():
+    pressure = np.array([0.002, 0.011, 0.05, 0.2, 1.0])
+    temperature = np.array([220., 240., 260., 300., 330.])
+    fraction = np.linspace(0.03, 0.07, pressure.size)
+    mixing = np.array([1 - fraction, fraction])
+    return pressure, temperature, mixing
+
+
+@pytest.fixture
+def opacity_file(tmp_path):
+    def write(storage="log10_float32", empty=False):
+        path = tmp_path / f"{storage}.h5"
+        with h5py.File(path, "w") as file:
+            header = file.create_group("header")
+            header["opacity_type"] = "molecular+continuum"
+            header["storage_format"] = storage
+            header["pressure_unit"] = "bar"
+            header["temperature_unit"] = "kelvin"
+            header["wavelength_unit"] = "micron"
+            header["molecular_unit"] = "cm2/molecule"
+            header["pressure"] = [0.001, 0.1, 1.5]
+            header["temperature"] = [180., 275., 370.]
+            header["continuum_temperatures"] = [] if empty else [180., 370.]
+            header["wavelength"] = np.linspace(0.5, 2.0, 7)
+            names = h5py.string_dtype()
+            header.create_dataset("molecular_names", data=[] if empty else ["CO2"], dtype=names)
+            header.create_dataset("continuum_names", data=[] if empty else ["N2-N2", "N2-xs"], dtype=names)
+            mol = file.create_group("molecular")
+            con = file.create_group("continuum")
+
+            def table(group, name, log_values):
+                if storage == "log10_uint16":
+                    low, high = log_values.min(), log_values.max()
+                    encoded = np.rint((log_values - low) * (65535 / (high - low))).astype("u2")
+                    dataset = group.create_dataset(name, data=encoded)
+                    dataset.attrs.update(y_min=low, y_max=high)
+                    return dataset
+                return group.create_dataset(name, data=log_values.astype("f4"))
+
+            if not empty:
+                variation = np.linspace(-0.4, 0.4, 7)
+                p, t = np.indices((3, 3))
+                table(mol, "CO2", -25 + 0.4 * p[..., None] + 0.25 * t[..., None] + variation)
+                cia = table(con, "N2-N2", -7 + np.array([[0.], [0.8]]) + variation)
+                cia.attrs.update(continuum_type="cia", primary_species="N2",
+                                 secondary_species="N2", opacity_unit="cm-1 amagat-2")
+                xs = table(con, "N2-xs", -27 + np.array([[0.], [0.6]]) - variation)
+                xs.attrs.update(continuum_type="cross_section", primary_species="N2",
+                                opacity_unit="cm2/molecule")
+        return path
+
+    return write
