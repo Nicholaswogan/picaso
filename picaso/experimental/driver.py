@@ -760,6 +760,29 @@ def _read_hdf5_scalar(group, name, filename, default=None):
         return value.item()
     return value
 
+
+def _validate_opacity_grid_units(header, filename):
+    """Check grid units, using the solver's units for missing legacy labels.
+
+    Accept case-insensitive labels with optional surrounding whitespace.
+    Wavelength labels also apply to correlated-k bin edges.
+    """
+    expected_units = (
+        ("pressure_unit", "bar", {"bar", "bars"}),
+        ("temperature_unit", "K", {"k", "kelvin", "kelvins"}),
+        ("wavelength_unit", "micron", {
+            "micron", "microns", "um", "μm",
+            "micrometer", "micrometers", "micrometre", "micrometres",
+        }),
+    )
+    for field, expected, aliases in expected_units:
+        unit = _read_hdf5_scalar(header, field, filename, default=expected)
+        if not isinstance(unit, str) or unit.strip().casefold() not in aliases:
+            raise ValueError(
+                f"{filename!r} has unsupported header/{field} {unit!r}; expected {expected!r}"
+            )
+
+
 _MISSING = object()
 
 def _read_hdf5_attr_scalar(obj, name, filename, default=_MISSING):
@@ -864,6 +887,7 @@ class RadtranOpacitiesCK:
 
         with h5py.File(opacity_filename, "r") as file:
             header = file["header"]
+            _validate_opacity_grid_units(header, opacity_filename)
             molecular_group = file["molecular"]
             continuum_group = file["continuum"]
 
@@ -1252,6 +1276,11 @@ class RadtranOpacities:
 
         self.file = h5py.File(self.opacity_filename, "r")
         self._header = self.file["header"]
+        try:
+            _validate_opacity_grid_units(self._header, self.opacity_filename)
+        except ValueError:
+            self.close()
+            raise
         self._molecular_group = self.file["molecular"]
         self._continuum_group = self.file["continuum"]
         self.storage_format = _read_hdf5_scalar(self._header, "storage_format", self.opacity_filename)

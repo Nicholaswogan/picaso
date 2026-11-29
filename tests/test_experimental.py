@@ -1,6 +1,7 @@
 from pathlib import Path
 import sys
 
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
@@ -17,6 +18,7 @@ from picaso import optics
 from picaso import fluxes
 from picaso import fluxes_noalloc
 from picaso import experimental
+from picaso.experimental.driver import _make_radtran_opacities
 from picaso.experimental import fluxes as experimental_fluxes
 from picaso.experimental import opacityfiles as experimental_opacityfiles
 from picaso.experimental import raman as experimental_raman
@@ -698,3 +700,50 @@ def test_hdf5_chunk_shape_adapts_molecular_chunks_for_continuum():
 
     assert experimental_opacityfiles._hdf5_chunk_shape(chunks, (20, 30, 60718)) == chunks
     assert experimental_opacityfiles._hdf5_chunk_shape(chunks, (30, 60718)) == (1, 4096)
+
+
+@pytest.mark.parametrize("opacity_type", ["molecular+continuum", "correlated-k"])
+@pytest.mark.parametrize("units, invalid", [
+    ({"pressure_unit": "bar", "temperature_unit": "kelvin", "wavelength_unit": "micron"}, None),
+    ({"pressure_unit": " BAR ", "temperature_unit": "K", "wavelength_unit": "µm"}, None),
+    ({}, None),
+    ({"pressure_unit": "Pa"}, ("pressure_unit", "bar")),
+    ({"temperature_unit": "C"}, ("temperature_unit", "K")),
+    ({"wavelength_unit": "nm"}, ("wavelength_unit", "micron")),
+])
+def test_opacity_grid_units(tmp_path, opacity_type, units, invalid):
+    path = tmp_path / "opacity.h5"
+    with h5py.File(path, "w") as file:
+        header = file.create_group("header")
+        for field, value in units.items():
+            header[field] = value
+        header["opacity_type"] = opacity_type
+        header["storage_format"] = "log10_float32"
+        header["pressure"] = [0.1, 1.0]
+        header["temperature"] = [250.0, 300.0]
+        header["continuum_temperatures"] = []
+        header["wavelength"] = [1.0, 2.0]
+        header.create_dataset("molecular_names", (0,), dtype=h5py.string_dtype())
+        header.create_dataset("continuum_names", (0,), dtype=h5py.string_dtype())
+        file.create_group("molecular")
+        file.create_group("continuum")
+        if opacity_type == "correlated-k":
+            header["molecular_unit"] = "cm2/molecule"
+            header["continuum_unit"] = ""
+            header["bin_edges"] = [[0.5, 1.5], [1.5, 2.5]]
+            header["g_points"] = [0.5]
+            header["g_weights"] = [1.0]
+
+    if invalid is not None:
+        field, expected = invalid
+        with pytest.raises(ValueError, match=rf"opacity\.h5.*header/{field}.*expected '{expected}'"):
+            _make_radtran_opacities(path, None, None)
+    else:
+        opacities = _make_radtran_opacities(path, None, None)
+        try:
+            np.testing.assert_array_equal(opacities.wavelength, [1.0, 2.0])
+            np.testing.assert_array_equal(opacities.pressure, [0.1, 1.0])
+            np.testing.assert_array_equal(opacities.temperature, [250.0, 300.0])
+        finally:
+            if opacity_type == "molecular+continuum":
+                opacities.close()
