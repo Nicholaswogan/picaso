@@ -811,7 +811,57 @@ class TransmissionResult:
             self._allocate(nwavelengths)
 
 
+@nb.njit
+def prepare_transit_geometry(nlevel, z, dz, rstar, mmw, k_b, amu, player, tlayer, colden):
+    """Precompute wavelength-independent chord weights and annulus areas."""
+    layer_scale = mmw * amu / colden
+    chord_weights = np.empty((nlevel, nlevel - 1), dtype=np.float64)
+    for i in range(1, nlevel):
+        reference_shell = z[i]
+        reference_squared = reference_shell * reference_shell
+        for j in range(i):
+            layer = i - j - 1
+            outer_shell = z[layer]
+            inner_shell = z[layer + 1]
+            length = np.sqrt(outer_shell * outer_shell - reference_squared)
+            if inner_shell != reference_shell and outer_shell != reference_shell:
+                length -= np.sqrt(inner_shell * inner_shell - reference_squared)
+            chord_weights[i, layer] = 2.0 * layer_scale[layer] * length * player[layer] / tlayer[layer] / k_b
+
+    annulus_areas = z * dz
+    base_depth = (z.min() / rstar) ** 2.0
+    depth_scale = 2.0 / (rstar * rstar)
+    return chord_weights, annulus_areas, base_depth, depth_scale
+
+
 @nb.njit(parallel=True)
+def get_transit_1d_precomputed(
+    chord_weights,
+    annulus_areas,
+    base_depth,
+    depth_scale,
+    nwavelengths_in_chunk,
+    ngauss_ck,
+    dtau,
+    ck_weights,
+    transit_depth,
+):
+    """Solve a wavelength chunk using prepared transit geometry."""
+    for iw in nb.prange(nwavelengths_in_chunk):
+        transit_iw = 0.0
+        for igauss in range(ngauss_ck):
+            total = 0.0
+            for i in range(1, annulus_areas.size):
+                tauall = 0.0
+                for j in range(i):
+                    layer = i - j - 1
+                    tauall += chord_weights[i, layer] * dtau[iw, igauss, layer]
+                total += (1.0 - np.exp(-tauall)) * annulus_areas[i]
+            transit_iw += ck_weights[igauss] * (base_depth + depth_scale * total)
+        transit_depth[iw] = transit_iw
+
+
+@nb.njit
 def get_transit_1d(
     nlevel,
     nwavelengths_in_chunk,
@@ -830,74 +880,7 @@ def get_transit_1d(
     transit_depth,
 ):
     """Compute transmission spectra for a single atmosphere."""
-
-    for iw in nb.prange(nwavelengths_in_chunk):
-        transit_iw = 0.0
-        for igauss in range(ngauss_ck):
-            transit_iw += ck_weights[igauss] * get_transit_1d_w(
-                nlevel,
-                z,
-                dz,
-                rstar,
-                mmw,
-                k_b,
-                amu,
-                player,
-                tlayer,
-                colden,
-                dtau[iw, igauss, :],
-            )
-        transit_depth[iw] = transit_iw
-
-
-@nb.njit
-def get_transit_1d_w(
-    nlevel,
-    z,
-    dz,
-    rstar,
-    mmw,
-    k_b,
-    amu,
-    player,
-    tlayer,
-    colden,
-    dtau,
-):
-    """Per-wavelength transmission solve used by :func:`get_transit_1d`."""
-
-    nlayer = nlevel - 1
-    mmw_grams = mmw * amu
-    total = 0.0
-    zmin = z[0]
-    for i in range(1, nlevel):
-        if z[i] < zmin:
-            zmin = z[i]
-
-    for i in range(nlevel):
-        tauall = 0.0
-        reference_shell = z[i]
-        for j in range(i):
-            inner_shell = z[i - j]
-            outer_shell = z[i - j - 1]
-            if (inner_shell != reference_shell) and (outer_shell != reference_shell):
-                integrate_segment = (
-                    np.sqrt(outer_shell * outer_shell - reference_shell * reference_shell)
-                    - np.sqrt(inner_shell * inner_shell - reference_shell * reference_shell)
-                )
-            else:
-                integrate_segment = np.sqrt(outer_shell * outer_shell - reference_shell * reference_shell)
-
-            layer_idx = i - j - 1
-            tauall += (
-                2.0
-                * (dtau[layer_idx] / colden[layer_idx] * mmw_grams[layer_idx])
-                * integrate_segment
-                * player[layer_idx]
-                / tlayer[layer_idx]
-                / k_b
-            )
-
-        total += (1.0 - np.exp(-tauall)) * z[i] * dz[i]
-
-    return (zmin / rstar) ** 2.0 + 2.0 / (rstar * rstar) * total
+    weights, areas, base, scale = prepare_transit_geometry(nlevel, z, dz, rstar, mmw, k_b, amu, player, tlayer, colden)
+    get_transit_1d_precomputed(
+        weights, areas, base, scale, nwavelengths_in_chunk, ngauss_ck, dtau, ck_weights, transit_depth
+    )
