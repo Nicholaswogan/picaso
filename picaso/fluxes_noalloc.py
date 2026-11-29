@@ -26,6 +26,7 @@ def setup_tri_diag_inplace(
     gama,
     exptrm_positive,
     exptrm_minus,
+    rhs_only=False,
 ):
     """
     Build the tridiagonal coefficients for one wavelength row in place.
@@ -59,17 +60,18 @@ def setup_tri_diag_inplace(
         Positive exponential factors from Eq. 44.
     exptrm_minus : ndarray of float64, shape (nlayer,)
         Inverse exponential factors from Eq. 44.
+    rhs_only : bool
+        Update D and leave the previously factored matrix in A, B and C.
     """
-    A[0] = 0.0
-    B[0] = gama[0] + 1.0
-    C[0] = gama[0] - 1.0
+    if not rhs_only:
+        A[0] = 0.0
+        B[0] = gama[0] + 1.0
+        C[0] = gama[0] - 1.0
     D[0] = b_top - c_minus_up[0]
 
     for k in range(nlayer - 1):
         e1 = exptrm_positive[k] + gama[k] * exptrm_minus[k]
-        e2 = exptrm_positive[k] - gama[k] * exptrm_minus[k]
         e3 = gama[k] * exptrm_positive[k] + exptrm_minus[k]
-        e4 = gama[k] * exptrm_positive[k] - exptrm_minus[k]
 
         g = gama[k + 1]
         cp_up = c_plus_up[k + 1]
@@ -78,25 +80,28 @@ def setup_tri_diag_inplace(
         cm_down = c_minus_down[k]
 
         row = 2 * k + 1
-        A[row] = (e1 + e3) * (g - 1.0)
-        B[row] = (e2 + e4) * (g - 1.0)
-        C[row] = 2.0 * (1.0 - g * g)
+        if not rhs_only:
+            e2 = exptrm_positive[k] - gama[k] * exptrm_minus[k]
+            e4 = gama[k] * exptrm_positive[k] - exptrm_minus[k]
+            A[row] = (e1 + e3) * (g - 1.0)
+            B[row] = (e2 + e4) * (g - 1.0)
+            C[row] = 2.0 * (1.0 - g * g)
+            A[row + 1] = 2.0 * (1.0 - gama[k] * gama[k])
+            B[row + 1] = (e1 - e3) * (g + 1.0)
+            C[row + 1] = (e1 + e3) * (g - 1.0)
+
         D[row] = (g - 1.0) * (cp_up - cp_down) + (1.0 - g) * (cm_down - cm_up)
+        D[row + 1] = e3 * (cp_up - cp_down) + e1 * (cm_down - cm_up)
 
-        row = 2 * k + 2
-        A[row] = 2.0 * (1.0 - gama[k] * gama[k])
-        B[row] = (e1 - e3) * (g + 1.0)
-        C[row] = (e1 + e3) * (g - 1.0)
-        D[row] = e3 * (cp_up - cp_down) + e1 * (cm_down - cm_up)
+    if not rhs_only:
+        e1 = exptrm_positive[nlayer - 1] + gama[nlayer - 1] * exptrm_minus[nlayer - 1]
+        e2 = exptrm_positive[nlayer - 1] - gama[nlayer - 1] * exptrm_minus[nlayer - 1]
+        e3 = gama[nlayer - 1] * exptrm_positive[nlayer - 1] + exptrm_minus[nlayer - 1]
+        e4 = gama[nlayer - 1] * exptrm_positive[nlayer - 1] - exptrm_minus[nlayer - 1]
 
-    e1 = exptrm_positive[nlayer - 1] + gama[nlayer - 1] * exptrm_minus[nlayer - 1]
-    e2 = exptrm_positive[nlayer - 1] - gama[nlayer - 1] * exptrm_minus[nlayer - 1]
-    e3 = gama[nlayer - 1] * exptrm_positive[nlayer - 1] + exptrm_minus[nlayer - 1]
-    e4 = gama[nlayer - 1] * exptrm_positive[nlayer - 1] - exptrm_minus[nlayer - 1]
-
-    A[2 * nlayer - 1] = e1 - surf_reflect * e3
-    B[2 * nlayer - 1] = e2 - surf_reflect * e4
-    C[2 * nlayer - 1] = 0.0
+        A[2 * nlayer - 1] = e1 - surf_reflect * e3
+        B[2 * nlayer - 1] = e2 - surf_reflect * e4
+        C[2 * nlayer - 1] = 0.0
     D[2 * nlayer - 1] = b_surface - c_plus_down[nlayer - 1] + surf_reflect * c_minus_down[nlayer - 1]
 
 
@@ -135,6 +140,34 @@ def tri_diag_solve_inplace(l, a, b, c, d):
 
         for i in range(l - 2, -1, -1):
             d[i] = d[i] - c[i] * d[i + 1]
+
+@nb.njit(cache=True)
+def factor_tri_diag_inplace(l, a, b, c):
+    """Factor a tridiagonal matrix for reuse across right-hand sides.
+
+    Overwrite the interior entries of b with inverse pivots, keep the
+    first and last pivots as divisors, and normalize c for back substitution.
+    """
+    c[0] = c[0] / b[0]
+    for i in range(1, l - 1):
+        inv_denom = 1.0 / (b[i] - a[i] * c[i - 1])
+        b[i] = inv_denom
+        c[i] = c[i] * inv_denom
+    if l > 1:
+        b[l - 1] = b[l - 1] - a[l - 1] * c[l - 2]
+
+
+@nb.njit(cache=True)
+def solve_factored_tri_diag_inplace(l, a, b, c, d):
+    """Overwrite d with the solution using factors from factor_tri_diag_inplace."""
+    d[0] = d[0] / b[0]
+    for i in range(1, l - 1):
+        d[i] = (d[i] - a[i] * d[i - 1]) * b[i]
+    if l > 1:
+        d[l - 1] = (d[l - 1] - a[l - 1] * d[l - 2]) / b[l - 1]
+        for i in range(l - 2, -1, -1):
+            d[i] = d[i] - c[i] * d[i + 1]
+
 
 @jitclass
 class GetReflected1DWorkspace:

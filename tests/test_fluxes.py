@@ -211,6 +211,23 @@ def test_tri_diag_solve_matches_inplace():
     np.testing.assert_allclose(d_inplace, expected)
 
 
+@pytest.mark.parametrize("size", [2, 5])
+def test_factored_tri_diag_reuses_matrix(size):
+    a = np.full(size, -1.0)
+    b = np.full(size, 4.0)
+    c = np.full(size, -0.5)
+    a[0] = c[-1] = 0.0
+
+    factored_b, factored_c = b.copy(), c.copy()
+    fluxes_noalloc.factor_tri_diag_inplace(size, a, factored_b, factored_c)
+
+    for rhs in (np.ones(size), np.arange(size, dtype=np.float64)):
+        expected = rhs.copy()
+        fluxes_noalloc.tri_diag_solve_inplace(size, a, b, c.copy(), expected)
+        fluxes_noalloc.solve_factored_tri_diag_inplace(size, a, factored_b, factored_c, rhs)
+        np.testing.assert_array_equal(rhs, expected)
+
+
 def test_setup_tri_diag_matches_inplace():
     nlayer = 3
     nwno = 4

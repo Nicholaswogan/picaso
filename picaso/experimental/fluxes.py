@@ -14,7 +14,12 @@ from numba import types
 from numba import typed
 import numpy as np
 
-from ..fluxes_noalloc import setup_tri_diag_inplace, tri_diag_solve_inplace
+from ..fluxes_noalloc import (
+    factor_tri_diag_inplace,
+    setup_tri_diag_inplace,
+    solve_factored_tri_diag_inplace,
+    tri_diag_solve_inplace,
+)
 
 
 @nb.njit(cache=True)
@@ -706,6 +711,7 @@ def get_reflected_1d_w(
                 for i in range(nlayer):
                     g3[i] = 0.5 * (1.0 - sq3 * ftau_cld[i] * cosb[i] * u0)
 
+            exp_up = np.exp(-tau[0] / u0)
             for i in range(nlayer):
                 g4 = 1.0 - g3[i]
                 denom = lamda[i] * lamda[i] - inv_u0_sq
@@ -713,14 +719,17 @@ def get_reflected_1d_w(
                 a_minus[i] = f0pi_w * w0_iw * (g4 * (g1[i] + inv_u0) + g2[i] * g3[i]) / denom
                 a_plus[i] = f0pi_w * w0_iw * (g3[i] * (g1[i] - inv_u0) + g2[i] * g4) / denom
 
-                exp_up = np.exp(-tau[i] / u0)
                 exp_down = np.exp(-tau[i + 1] / u0)
                 c_minus_up[i] = a_minus[i] * exp_up
                 c_plus_up[i] = a_plus[i] * exp_up
                 c_minus_down[i] = a_minus[i] * exp_down
                 c_plus_down[i] = a_plus[i] * exp_down
+                exp_up = exp_down
 
             b_surface = surf_reflect_w * u0 * f0pi_w * np.exp(-tau[nlevel - 1] * inv_u0)
+            # The matrix depends on the optical properties. Only its RHS
+            # changes with the incident beam angle.
+            first_angle = nt == 0 and ng == 0
             setup_tri_diag_inplace(
                 A,
                 B,
@@ -737,8 +746,11 @@ def get_reflected_1d_w(
                 gama,
                 exptrm_positive,
                 exptrm_minus,
+                rhs_only=not first_angle,
             )
-            tri_diag_solve_inplace(2 * nlayer, A, B, C, D)
+            if first_angle:
+                factor_tri_diag_inplace(2 * nlayer, A, B, C)
+            solve_factored_tri_diag_inplace(2 * nlayer, A, B, C, D)
 
             for i in range(nlayer):
                 positive[i] = D[2 * i] + D[2 * i + 1]
