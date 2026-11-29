@@ -432,10 +432,10 @@ def _make_legacy_atmosphere(profile_df):
     inputs = jdi.inputs()
     inputs.phase_angle(0.0, num_gangle=10, num_tangle=1)
     inputs.gravity(
-        radius=1.0,
-        radius_unit=u.Unit("R_earth"),
-        mass=1.0,
-        mass_unit=u.Unit("M_earth"),
+        radius=experimental.R_EARTH_CGS,
+        radius_unit=u.cm,
+        mass=experimental.M_EARTH_CGS,
+        mass_unit=u.g,
     )
 
     profile_df = profile_df.copy()
@@ -447,9 +447,13 @@ def _make_legacy_atmosphere(profile_df):
     inputs.atmosphere(df=profile_df, exclude_mol=None)
 
     legacy = atmsetup.ATMSETUP(inputs.inputs)
+    # Compare the solvers using the same constants across Astropy versions.
+    legacy.c.k_b = experimental.KB_CGS
+    legacy.c.amu = experimental.AMU_CGS
+    legacy.c.G = experimental.G_CGS
     legacy.planet.radius = inputs.inputs["planet"]["radius"]
     legacy.planet.mass = inputs.inputs["planet"]["mass"]
-    legacy.planet.gravity = inputs.inputs["planet"]["gravity"]
+    legacy.planet.gravity = legacy.c.G * legacy.planet.mass / legacy.planet.radius**2
     legacy.get_profile()
     legacy.get_mmw()
     legacy.get_density()
