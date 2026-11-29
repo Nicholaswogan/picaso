@@ -18,9 +18,10 @@ from .fluxes import (
     ThermalResult,
     ThermalSolver,
     TransmissionResult,
-    get_transit_1d,
     get_reflected_1d,
     get_thermal_1d,
+    get_transit_1d_precomputed,
+    prepare_transit_geometry,
 )
 from .rayleigh import (
     compute_sigma as compute_rayleigh_sigma,
@@ -2835,7 +2836,7 @@ class Radtran:
         spectrum *= scale_factor
         self.reflected_result.albedo[ind_wv0:ind_wv1] += spectrum
 
-    def _radiate_transmission(self, ind_wv0, ind_wv1, scale_factor):
+    def _prepare_transmission(self):
 
         if self.star is None:
             raise ValueError("transmission requires a star with a finite radius")
@@ -2844,12 +2845,8 @@ class Radtran:
                 f"transmission requires a finite positive stellar radius, got {self.star.radius}"
             )
 
-        chunk_width = ind_wv1 - ind_wv0
-
-        get_transit_1d(
+        return prepare_transit_geometry(
             self.atmosphere.nlayers + 1,
-            chunk_width,
-            self.opacities_result.ngauss,
             self.atmosphere.level_z,
             self.atmosphere.level_dz,
             self.star.radius,
@@ -2859,6 +2856,14 @@ class Radtran:
             self.atmosphere.level_pressures_cgs,
             self.atmosphere.level_temperatures,
             self.atmosphere.layer_colden,
+        )
+
+    def _radiate_transmission(self, ind_wv0, ind_wv1, scale_factor, geometry):
+        chunk_width = ind_wv1 - ind_wv0
+        get_transit_1d_precomputed(
+            *geometry,
+            chunk_width,
+            self.opacities_result.ngauss,
             self.opacities_result.dtau[:chunk_width, :, :],
             self.opacities_result.ck_weights,
             self.opacities_result.spectrum[:chunk_width],
@@ -2882,13 +2887,13 @@ class Radtran:
             self.transmission_result._ensure(self.opacities.nwavelength)
             self.transmission_result.rprs2[:] = 0.0
 
-    def _radiate(self, ind_wv0, ind_wv1, calculation, scale_factor):
+    def _radiate(self, ind_wv0, ind_wv1, calculation, scale_factor, transit_geometry):
         if calculation == 'thermal':
             self._radiate_thermal(ind_wv0, ind_wv1, scale_factor)
         elif calculation == 'reflected':
             self._radiate_reflected(ind_wv0, ind_wv1, scale_factor)
         elif calculation == 'transmission':
-            self._radiate_transmission(ind_wv0, ind_wv1, scale_factor)
+            self._radiate_transmission(ind_wv0, ind_wv1, scale_factor, transit_geometry)
 
     def _post_process(self, calculation):
         if calculation == 'thermal':
@@ -2949,6 +2954,7 @@ class Radtran:
 
         # Setup star
         self._setup_star(star)
+        transit_geometry = self._prepare_transmission() if calculation == 'transmission' else None
 
         # Prepare interpolation
         self._prepare_interpolation()
@@ -2965,7 +2971,7 @@ class Radtran:
             self._compute_opacity(ind_wv0, ind_wv1, exclude_mol)
 
             # Do the RT for the wavelength chunk
-            self._radiate(ind_wv0, ind_wv1, calculation, scale_factor_cloudy)
+            self._radiate(ind_wv0, ind_wv1, calculation, scale_factor_cloudy, transit_geometry)
 
             # If patchy clouds
             if self.clouds is not None and self.clouds.do_holes:
@@ -2974,7 +2980,7 @@ class Radtran:
                 self._adjust_opacity_for_clearsky(ind_wv0, ind_wv1)
 
                 # Do RT for clear-sky portion
-                self._radiate(ind_wv0, ind_wv1, calculation, scale_factor_clear)
+                self._radiate(ind_wv0, ind_wv1, calculation, scale_factor_clear, transit_geometry)
 
         # Do any needed post-processing
         self._post_process(calculation)

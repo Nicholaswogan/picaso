@@ -367,13 +367,12 @@ def _call_legacy_transmission(case):
     )
 
 
-def _call_experimental_transmission(case):
+def _call_experimental_transmission(case, dtau, ck_weights):
     transit_depth = np.full(case["nwno"], np.nan, dtype=np.float64)
-    ck_weights = np.array([1.0], dtype=np.float64)
     experimental_fluxes.get_transit_1d.py_func(
         case["nlevel"],
         case["nwno"],
-        1,
+        ck_weights.size,
         case["z"].copy(),
         case["dz"].copy(),
         case["rstar"],
@@ -383,7 +382,7 @@ def _call_experimental_transmission(case):
         case["player"].copy(),
         case["tlayer"].copy(),
         case["colden"].copy(),
-        case["dtau"][:, None, :].copy(),
+        dtau,
         ck_weights,
         transit_depth,
     )
@@ -661,10 +660,16 @@ def test_experimental_reflected_toa_parity(reflected_case_kwargs):
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
 
 
-def test_experimental_transmission_toa_parity():
+@pytest.mark.parametrize("opacity_scales, ck_weights", [([1.0], [1.0]), ([0.2, 4.0], [0.3, 0.7])])
+def test_experimental_transmission_toa_parity(opacity_scales, ck_weights):
     case = _make_transmission_case()
-    expected = _call_legacy_transmission(case)
-    actual = _call_experimental_transmission(case)
+    weights = np.asarray(ck_weights, dtype=np.float64)
+    dtau = case["dtau"][:, None, :] * np.asarray(opacity_scales)[None, :, None]
+    expected = sum(
+        weight * _call_legacy_transmission(dict(case, dtau=dtau[:, i, :]))
+        for i, weight in enumerate(weights)
+    )
+    actual = _call_experimental_transmission(case, dtau, weights)
 
     assert actual.shape == (case["nwno"],)
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
