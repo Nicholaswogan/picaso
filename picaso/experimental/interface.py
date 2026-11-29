@@ -416,12 +416,11 @@ def bundle_to_phase(bundle):
     )
 
 
-def build_returns(opacityclass: ExperimentalRT, calculation: str):
+def build_returns(opacityclass: ExperimentalRT, calculation: str, result):
 
     rad = opacityclass.rad
-    result = rad._get_result(calculation)
-    returns = {"wavenumber": opacityclass.wno}
-    wno = opacityclass.wno
+    wno = opacityclass.wno.copy()
+    returns = {"wavenumber": wno}
     flip = slice(None, None, -1)
 
     if calculation == "reflected":
@@ -520,7 +519,7 @@ def picaso(
     opacityclass.rad.phase = phase
 
     # Calculation
-    _ = opacityclass.rad.spectrum(
+    result = opacityclass.rad.spectrum(
         atmosphere,
         planet,
         clouds,
@@ -532,7 +531,7 @@ def picaso(
     )
 
     # Return
-    return build_returns(opacityclass, calculation)
+    return build_returns(opacityclass, calculation, result)
 
 
 
