@@ -178,25 +178,30 @@ Keep JAX tests under `tests/experimental_jax/`.
   of batch sizes. Include peak VRAM and compare numerical accuracy on the
   matched workload alongside timing.
 
-## Running the current array-based transit implementation
+## Running the clear-sky transit implementation
 
 Install the optional dependency with `python -m pip install -e '.[jax]'` and set
 `JAX_ENABLE_X64=1` before starting Python.
 
 ```python
-from picaso.experimental_jax import Radtran
+from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star
 
 rt = Radtran("opacities.h5", ["N2", "CO2"], [28.0, 44.0], tile_size=512)
-wavelength_um, transit_depth = rt.spectrum(
-    [0.01, 0.1, 1.0],
-    [230.0, 250.0, 275.0],
-    [[0.98, 0.98, 0.98], [0.02, 0.02, 0.02]],
-    planet_radius_cm=6.3781e8,
-    planet_mass_g=5.9722e27,
-    star_radius_cm=6.957e10,
-    reference_pressure_bar=1.0,
+atmosphere = Atmosphere(
+    pressures=[0.01, 0.1, 1.0],
+    temperatures=[230.0, 250.0, 275.0],
+    mixing_ratios=[[0.98, 0.98, 0.98], [0.02, 0.02, 0.02]],
+    reference_pressure=1.0,
 )
+planet = Planet(radius=1.0, mass=1.0)
+star = Star(radius=1.0)
+wavelength_um, transit_depth = rt.spectrum(atmosphere, planet, star=star)
 ```
+
+Atmospheric pressures are in bar and temperatures in kelvin. Planetary
+radius and mass are in Earth units, and stellar radius is in solar units.
+The mixing-ratio rows follow `rt.species`. Supply arrays for the fields you
+want to batch or differentiate with JAX.
 
 This first implementation covers clear-sky transit with resampled molecular
 opacity, continua, and Rayleigh scattering. Resident opacity tables are

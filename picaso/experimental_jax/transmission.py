@@ -14,7 +14,7 @@ _G = 6.67430e-8
 _LOG10 = log(10.0)
 
 
-class Atmosphere(NamedTuple):
+class PreparedAtmosphere(NamedTuple):
     radius: jax.Array
     level_dz: jax.Array
     layer_dz: jax.Array
@@ -67,9 +67,9 @@ def prepare_atmosphere(pressure_bar, temperature, mixing, species_mu, radius, ma
     # Both PICASO transit drivers use the outer level's P/T along each chord.
     chord_density = pressure[:-1] / (_KB * temperature[:-1])
     column_mass = jnp.diff(pressure) / layer_gravity
-    return Atmosphere(radii, dz, radii[:-1] - radii[1:], layer_pressure,
-                      layer_temperature, chord_density, layer_mu, column_mass,
-                      layer_mixing * density, layer_mixing * column_mass / (layer_mu * _AMU))
+    return PreparedAtmosphere(radii, dz, radii[:-1] - radii[1:], layer_pressure,
+                              layer_temperature, chord_density, layer_mu, column_mass,
+                              layer_mixing * density, layer_mixing * column_mass / (layer_mu * _AMU))
 
 
 def prepare_geometry(atmosphere, star_radius):

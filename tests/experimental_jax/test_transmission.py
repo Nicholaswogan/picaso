@@ -4,15 +4,11 @@ import pytest
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 
-from picaso.experimental_jax import Radtran
-from picaso.experimental_jax import opacities
+from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star, opacities
 
 
 def _spectrum(model, pressure, temperature, mixing):
-    return model.spectrum(
-        pressure, temperature, mixing, planet_radius_cm=6.4e8,
-        planet_mass_g=6e27, star_radius_cm=7e10, reference_pressure_bar=1.0,
-    )[1]
+    return model.spectrum(Atmosphere(pressure, temperature, mixing), Planet(1.0, 1.0), star=Star(1.0))[1]
 
 
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
@@ -21,7 +17,7 @@ def test_transparent_atmosphere_returns_surface_depth(opacity_file, atmosphere, 
                     tile_size=3, include_rayleigh=False, opacity_mode=mode)
     actual = _spectrum(model, *atmosphere)
     assert actual.dtype == jnp.float64
-    np.testing.assert_allclose(actual, np.full(7, (6.4e8 / 7e10)**2), rtol=1e-14)
+    np.testing.assert_allclose(actual, np.full(7, (6.3781e8 / 6.957e10)**2), rtol=1e-14)
 
 
 def test_tiles_batch_and_gradients_through_spectrum(opacity_file, atmosphere):
@@ -29,25 +25,44 @@ def test_tiles_batch_and_gradients_through_spectrum(opacity_file, atmosphere):
     tiled = Radtran(filename, ["N2", "CO2"], [28., 44.], tile_size=3, include_rayleigh=False)
     full = Radtran(filename, ["N2", "CO2"], [28., 44.], tile_size=7, include_rayleigh=False)
     pressure, temperature, mixing = atmosphere
+    inputs = Atmosphere(pressure, temperature, mixing)
+    planet, star = Planet(1.0, 1.0), Star(1.0)
 
-    def spectra(temperature):
-        return _spectrum(tiled, pressure, temperature, mixing)
+    def spectra(profile):
+        return tiled.spectrum(profile, planet, star=star)[1]
 
     temps = jnp.stack([temperature, temperature + 5])
-    actual = jax.jit(jax.vmap(spectra))(temps)
+    axes = Atmosphere(None, 0, None, None)
+    actual = jax.jit(jax.vmap(spectra, in_axes=(axes,)))(inputs._replace(temperatures=temps))
     expected = np.stack([_spectrum(full, pressure, t, mixing) for t in temps])
     np.testing.assert_allclose(actual, expected, rtol=2e-13)
+    _, compiled = jax.jit(tiled.spectrum)(inputs, planet, star=star)
+    np.testing.assert_allclose(compiled, expected[0], rtol=2e-13)
 
-    def objective(temperature):
-        return spectra(temperature).sum()
+    def objective(profile, body, host_star):
+        return tiled.spectrum(profile, body, star=host_star)[1].sum()
 
-    gradient = jax.jit(jax.grad(objective))(temperature)
+    profile_grad, planet_grad, star_grad = jax.jit(jax.grad(objective, argnums=(0, 1, 2)))(
+        inputs, planet, star,
+    )
     direction = jnp.linspace(-0.5, 1.0, temperature.size)
     step = 1e-2
-    numerical = (objective(temperature + step * direction)
-                 - objective(temperature - step * direction)) / (2 * step)
-    assert np.isfinite(gradient).all() and abs(numerical) > 0
-    np.testing.assert_allclose(gradient @ direction, numerical, rtol=1e-7, atol=1e-13)
+    warmer = inputs._replace(temperatures=temperature + step * direction)
+    cooler = inputs._replace(temperatures=temperature - step * direction)
+    numerical = (objective(warmer, planet, star) - objective(cooler, planet, star)) / (2 * step)
+    assert np.isfinite(profile_grad.temperatures).all() and abs(numerical) > 0
+    np.testing.assert_allclose(profile_grad.temperatures @ direction, numerical, rtol=1e-7, atol=1e-13)
+    assert np.isfinite(planet_grad.mass) and planet_grad.radius > 0
+    np.testing.assert_allclose(star_grad.radius, -2 * objective(inputs, planet, star) / star.radius,
+                               rtol=1e-13)
+
+
+def test_spectrum_requires_mixing_ratio_rows_in_solver_species_order(opacity_file, atmosphere):
+    model = Radtran(opacity_file(), ["N2", "CO2"], [28., 44.])
+    pressure, temperature, mixing = atmosphere
+    assert model.species == ("N2", "CO2")
+    with pytest.raises(ValueError, match="mixing_ratios"):
+        model.spectrum(Atmosphere(pressure, temperature, mixing[:1]), Planet(1., 1.), star=Star(1.))
 
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])

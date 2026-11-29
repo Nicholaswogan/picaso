@@ -1,13 +1,45 @@
 """Standalone experimental JAX radiative transfer."""
 
 import operator
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax.typing import ArrayLike
 import numpy as np
 
 from .opacities import ResampledOpacitySource, select_opacity_rows
 from .transmission import prepare_spectrum, resident_spectrum, transit_tile
+
+_M_EARTH_CGS = 5.972167867791379e27
+_R_EARTH_CGS = 6.3781e8
+_R_SUN_CGS = 6.957e10
+
+
+class Atmosphere(NamedTuple):
+    """Level pressures in bar, temperatures in kelvin, and volume mixing ratios.
+
+    Mixing ratios have shape (species, level) in the solver's species order.
+    Reference pressure in bar sets the level where the planetary radius applies.
+    """
+
+    pressures: ArrayLike
+    temperatures: ArrayLike
+    mixing_ratios: ArrayLike
+    reference_pressure: ArrayLike = 1.0
+
+
+class Planet(NamedTuple):
+    """Planetary radius and mass in Earth units."""
+
+    radius: ArrayLike
+    mass: ArrayLike
+
+
+class Star(NamedTuple):
+    """Stellar radius in solar units."""
+
+    radius: ArrayLike
 
 
 class Radtran:
@@ -35,6 +67,7 @@ class Radtran:
                 or not np.all(np.isfinite(weights)) or np.any(weights <= 0)):
             raise ValueError("provide unique species with one finite positive molecular weight each")
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
+        self._species = species
         self._cpu = jax.devices("cpu")[0]
         self.wavelength, self._axes, self._species_mu = jax.device_put(
             (source.wavelength, source.axes, weights), self._cpu,
@@ -48,31 +81,40 @@ class Radtran:
                 source.read(file, 0, tables)
             self._tables = jax.device_put(tables, self._cpu)
 
-    def spectrum(self, pressure_bar, temperature_k, mixing_ratios, *,
-                 planet_radius_cm, planet_mass_g, star_radius_cm, reference_pressure_bar):
+    @property
+    def species(self):
+        """Species names in mixing-ratio row order."""
+        return self._species
+
+    def spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star):
         """Return (wavelength in microns, transit depth) as JAX arrays.
 
         Supply positive, strictly increasing level pressures, positive level
         temperatures, and nonnegative mixing ratios (species by level) with
-        positive totals per level. The positive radii and mass use CGS units.
+        positive totals per level. Radii and mass must be positive.
         The reference pressure lies within the grid and is rounded up to a
         grid level. Its discrete anchor has zero derivative within a cell.
         Resident spectra support JAX transformations such as jit, grad, and
         vmap. Streamed spectra run a host I/O loop and are called eagerly.
         """
-        pressure, temperature, mixing, radius, mass, star, reference = (
+        if (not isinstance(atmosphere, Atmosphere)
+                or not isinstance(planet, Planet)
+                or not isinstance(star, Star)):
+            raise TypeError("spectrum expects Atmosphere, Planet, and Star inputs")
+        pressure, temperature, mixing, radius, mass, star_radius, reference = (
             jnp.asarray(value, dtype=jnp.float64) for value in (
-                pressure_bar, temperature_k, mixing_ratios, planet_radius_cm,
-                planet_mass_g, star_radius_cm, reference_pressure_bar,
+                atmosphere.pressures, atmosphere.temperatures, atmosphere.mixing_ratios,
+                planet.radius, planet.mass, star.radius, atmosphere.reference_pressure,
             )
         )
         if pressure.ndim != 1 or pressure.size < 2 or temperature.shape != pressure.shape:
             raise ValueError("provide at least two pressure levels and matching temperatures")
-        if mixing.shape != (self._species_mu.size, pressure.size):
+        if mixing.shape != (len(self.species), pressure.size):
             raise ValueError("mixing_ratios must have shape (species, pressure levels)")
-        if any(value.ndim != 0 for value in (radius, mass, star, reference)):
+        if any(value.ndim != 0 for value in (radius, mass, star_radius, reference)):
             raise ValueError("radii, mass, and reference pressure must be scalars")
-        inputs = pressure, temperature, mixing, radius, mass, star, reference
+        inputs = (pressure, temperature, mixing, radius * _R_EARTH_CGS,
+                  mass * _M_EARTH_CGS, star_radius * _R_SUN_CGS, reference)
         if self._source is None:
             depth = resident_spectrum(self._tables, self._axes, self._species_mu,
                                       self.wavelength, *inputs, self._tile_size)
@@ -98,4 +140,4 @@ class Radtran:
         return jax.device_put(depth, self._cpu)
 
 
-__all__ = ["Radtran"]
+__all__ = ["Atmosphere", "Planet", "Radtran", "Star"]

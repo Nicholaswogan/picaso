@@ -4,7 +4,7 @@ import pytest
 jax = pytest.importorskip("jax")
 
 from picaso import fluxes
-from picaso.experimental_jax.transmission import Atmosphere, prepare_geometry, solve_tile
+from picaso.experimental_jax.transmission import PreparedAtmosphere, prepare_geometry, solve_tile
 
 
 def test_transit_kernel_matches_core_at_matched_geometry_and_opacity():
@@ -22,7 +22,7 @@ def test_transit_kernel_matches_core_at_matched_geometry_and_opacity():
         z, dz, z.size, vertical_tau.shape[0], star, mu, kb, amu,
         pressure, temperature, column, vertical_tau.T,
     )
-    atmosphere = Atmosphere(z, dz, -np.diff(z), pressure, temperature,
-                            density, mu, column, density[None], (column / (mu * amu))[None])
+    atmosphere = PreparedAtmosphere(z, dz, -np.diff(z), pressure, temperature,
+                                    density, mu, column, density[None], (column / (mu * amu))[None])
     actual = jax.jit(lambda tau: solve_tile(tau, prepare_geometry(atmosphere, star)))(vertical_tau)
     np.testing.assert_allclose(actual, expected, rtol=1e-13)

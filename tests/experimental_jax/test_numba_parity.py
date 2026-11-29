@@ -4,12 +4,13 @@ import pytest
 pytest.importorskip("jax")
 
 from picaso import experimental as numba_rt
-from picaso.experimental_jax import Radtran
+from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star
 
 
+@pytest.mark.parametrize("mode", ["resident", "streamed"])
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
 @pytest.mark.parametrize("reference", [0.03, 1.0])
-def test_resident_transit_matches_experimental(opacity_file, atmosphere, storage, reference):
+def test_transit_matches_experimental(opacity_file, atmosphere, storage, reference, mode):
     filename = opacity_file(storage)
     pressure, temperature, mixing = atmosphere
     species = ["N2", "CO2"]
@@ -27,11 +28,10 @@ def test_resident_transit_matches_experimental(opacity_file, atmosphere, storage
     finally:
         expected_model.opacities.close()
 
-    model = Radtran(filename, species, weights, tile_size=4, wavelength_range=interval)
+    model = Radtran(filename, species, weights, tile_size=4, wavelength_range=interval, opacity_mode=mode)
     wavelength, depth = model.spectrum(
-        pressure, temperature, mixing, planet_radius_cm=planet.radius * numba_rt.R_EARTH_CGS,
-        planet_mass_g=planet.mass * numba_rt.M_EARTH_CGS, star_radius_cm=star.radius,
-        reference_pressure_bar=reference,
+        Atmosphere(pressure, temperature, mixing, reference_pressure=reference),
+        Planet(radius=1.1, mass=1.3), star=Star(radius=0.95),
     )
     np.testing.assert_array_equal(wavelength, expected.wavelength_um)
     np.testing.assert_allclose(depth, expected.rprs2, rtol=3e-12)
