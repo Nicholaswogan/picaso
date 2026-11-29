@@ -25,15 +25,50 @@ independent of the main PICASO reference-data directory.
 Wavelength parallelism on multiple CPU cores is desirable. Evaluate it after
 establishing the single-core baseline, using the same numerical kernels.
 
+## Contribution boundaries
+
+Keep changes within `picaso/experimental_jax/`, `tests/experimental_jax/`,
+and the GitHub Actions configuration under `.github/workflows/`. This keeps
+merges and rebases against upstream straightforward. Get explicit agreement
+before touching other paths, including core PICASO, the existing Numba
+experimental solver, and repository-wide packaging or configuration.
+
+Include an AI co-author trailer in each commit made by an AI. For Codex, use
+`Co-authored-by: Codex <codex@openai.com>`.
+
 ## Design
 
 ### Spectrum interface
 
-- Provide a standalone `Radtran.spectrum`-style interface returning wavelengths
-  and spectra on the selected grid. Batched spectra have leading batch axes and
-  a final wavelength axis. A caller can define its own binning, likelihood, and
-  inverse problem. In resident GPU mode the outputs stay on device unless the
-  caller transfers them.
+- Follow the experimental Numba call style with
+  `radtran.spectrum(atmosphere, planet, star=star)`. Return wavelengths and
+  spectra on the selected RT grid. Batched spectra have leading batch axes
+  and a final wavelength axis. A caller can define its own binning,
+  likelihood, and inverse problem. In resident GPU mode the outputs stay
+  on device unless the caller transfers them.
+- Set the species names, their order, and their molecular weights when
+  initializing `Radtran`. This fixes the species layout and determines
+  which opacity tables to load or stream. Include background gases in the
+  species list. `Atmosphere` holds level pressures,
+  level temperatures, mixing ratios, and reference pressure. The
+  mixing-ratio array uses `(species, level)` order, with rows aligned to
+  `Radtran`'s species order and checked against its species count.
+- For clear-sky transit, add `Atmosphere`, `Planet`, and `Star` as JAX pytrees
+  with numeric leaves. `Planet` supplies mass and radius and `Star` supplies
+  stellar radius. Unpack the objects into the existing array kernels so
+  resident differentiation and batching keep working.
+- Add `Clouds` for cloudy transit and reuse it for thermal and reflected
+  light. Align cloud pressures with the atmospheric layers. Add `Surface`
+  for thermal and reflected light, including scalar or spectral reflectance
+  and the hard-surface flag. Add an optional stellar spectrum for thermal
+  planet-to-star flux ratios. Add orbital distance and phase geometry when
+  reflected light needs them.
+- Let clouds, spectral surface reflectance, and the stellar spectrum each
+  use their own wavelength grid. Pass those grids and property values to
+  the device and interpolate onto the current RT tile. This keeps transfers
+  and temporary memory small when the input grids are coarser than the RT
+  grid. Keep interpolation differentiable with respect to the property
+  values in resident mode.
 - Treat numeric model inputs, such as temperatures, abundances, and radii, as
   arrays. Keep the RT mode, species list, grid sizes, and file and device setup
   outside the differentiated inputs. Prepare wavelength-independent geometry
@@ -92,21 +127,27 @@ establishing the single-core baseline, using the same numerical kernels.
 2. **Prove the streaming boundary.** Add a minimal CPU HDF5 tile loop that
    reuses the kernel. Match resident results across several tiles, including a
    partial last tile. Measure memory as the wavelength grid grows at fixed
-   tile size. This step can use uncached reads.
-3. **GPU resident transmission.** Run the same kernels on CUDA. Batch
-   atmospheres, check float32 scaling and gradients against float64, and measure
-   throughput over batch and wavelength tile sizes. Compare quantized and
-   decoded residency, and run the matched PLATON 7 comparison.
-4. **Complete the CPU modes.** Add the optional bounded streaming cache and
+   tile size. For uncached reads, determine the required interpolation rows
+   once per atmosphere and read only those rows per tile.
+3. **Object API for clear-sky transit.** Add `Atmosphere`, `Planet`, and
+   `Star`. Verify that the object-based call gives matching spectra in
+   resident and streamed modes and preserves resident gradients and batching.
+4. **GPU resident transmission.** When GPU hardware is available, run the
+   same kernels on CUDA. Batch atmospheres, check float32 scaling and gradients
+   against float64, and measure throughput over batch and wavelength tile sizes.
+   Compare quantized and decoded residency, and run the matched PLATON 7 comparison.
+5. **Complete the CPU modes.** Add the optional bounded streaming cache and
    verify the streamed differentiation design. Add resident correlated-k
    interpolation, gas mixing, and quadrature, and verify that mode on both
    CPU and GPU. Measure single-core performance on resampled and correlated-k
    cases. Evaluate optional CPU wavelength parallelism once those baselines
    are stable.
-5. **Port thermal emission and reflected light.** Reuse the API and tile
-   design. Cover the existing 1D boundary conditions, scattering, cloud
-   handling, and geometry in parity tests. Establish solver-specific precision
-   and gradient tolerances before considering the 1D rewrite complete.
+6. **Add cloudy transit and port thermal emission and reflected light.**
+   Add the remaining input objects and properties as each solver needs them.
+   Reuse the API and tile design. Cover the existing 1D boundary conditions,
+   scattering, cloud handling, and geometry in parity tests. Establish
+   solver-specific precision and gradient tolerances before considering the
+   1D rewrite complete.
 
 ## Tests and benchmarks
 
@@ -137,7 +178,7 @@ Keep JAX tests under `tests/experimental_jax/`.
   of batch sizes. Include peak VRAM and compare numerical accuracy on the
   matched workload alongside timing.
 
-## Running the first transit implementation
+## Running the current array-based transit implementation
 
 Install the optional dependency with `python -m pip install -e '.[jax]'` and set
 `JAX_ENABLE_X64=1` before starting Python.
