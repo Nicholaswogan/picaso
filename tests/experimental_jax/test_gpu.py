@@ -1,0 +1,68 @@
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star
+
+
+@pytest.fixture(scope="module")
+def gpu():
+    try:
+        devices = jax.devices("gpu")
+    except RuntimeError as exc:
+        pytest.skip(f"JAX GPU backend unavailable: {exc}")
+    return devices[0]
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_resident_gpu_transit(gpu, precision, opacity_file, atmosphere):
+    args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28., 44.])
+    reference = Radtran(*args, tile_size=3)
+    model = Radtran(*args, tile_size=3, device="gpu", precision=precision)
+    assert model.device == gpu
+    assert all(table.device == gpu for table in model._tables)
+    assert model._tables.molecular.dtype == model._tables.continuum.dtype == np.uint16
+
+    profile = Atmosphere(*atmosphere)
+    planet, star = Planet(1.2, 1.6), Star(0.95)
+    cpu_wavelength, cpu_depth = reference.spectrum(profile, planet, star=star)
+    cpu_profile = jax.device_put(profile, reference.device)
+    wavelength, depth = model.spectrum(cpu_profile, planet, star=star)
+    assert wavelength.device == depth.device == gpu
+    assert wavelength.dtype == depth.dtype == np.dtype(precision)
+    np.testing.assert_array_equal(wavelength, np.asarray(cpu_wavelength).astype(precision))
+    spectrum_tolerance = 1e-9 if precision == "float32" else 1e-14
+    np.testing.assert_allclose(depth, cpu_depth, atol=spectrum_tolerance, rtol=0)
+
+    profiles = profile._replace(temperatures=np.stack((profile.temperatures, profile.temperatures + 10)))
+    axes = Atmosphere(None, 0, None, None)
+
+    def spectra(batch):
+        return model.spectrum(batch, planet, star=star)[1]
+
+    actual = jax.jit(jax.vmap(spectra, in_axes=(axes,)))(profiles)
+    assert actual.device == gpu
+    expected = np.stack([
+        reference.spectrum(profile._replace(temperatures=t), planet, star=star)[1]
+        for t in profiles.temperatures
+    ])
+    assert np.max(np.abs(expected[0] - expected[1])) > spectrum_tolerance
+    np.testing.assert_allclose(actual, expected, atol=spectrum_tolerance, rtol=0)
+
+    def gradient(rt):
+        def mean_depth(t):
+            return rt.spectrum(profile._replace(temperatures=t), planet, star=star)[1].mean() * 1e6
+
+        return jax.jit(jax.grad(mean_depth))(jax.device_put(profile.temperatures, rt.device))
+
+    actual_grad, expected_grad = gradient(model), gradient(reference)
+    assert actual_grad.device == gpu
+    assert np.isfinite(actual_grad).all() and np.any(np.asarray(expected_grad) != 0)
+    gradient_tolerance = 3e-4 if precision == "float32" else 1e-10
+    np.testing.assert_allclose(actual_grad, expected_grad, atol=1e-9, rtol=gradient_tolerance)
+
+
+def test_gpu_requires_resident_opacities(opacity_file):
+    with pytest.raises(ValueError, match="GPU execution requires resident opacities"):
+        Radtran(opacity_file(), ["N2", "CO2"], [28., 44.], device="gpu", opacity_mode="streamed")

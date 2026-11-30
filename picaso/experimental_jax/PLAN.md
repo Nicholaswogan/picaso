@@ -224,9 +224,46 @@ end-to-end streamed differentiation are later milestones. Use resident mode
 for transformations of `Radtran.spectrum` such as `jax.jit` and `jax.grad`.
 
 Use `Radtran(..., precision="float32")` to test single-precision resident transit
-on CPU. Float64 remains the default. The float32 kernel combines cross sections
-with bulk columns or densities in log space before exponentiation. It also
-keeps the layer thicknesses from hydrostatic integration directly and uses them
-to form chord lengths, so small thicknesses survive rounding of planetary radii.
-Use float64 as the accuracy reference, and repeat the comparisons on the
-target GPU before drawing conclusions about GPU precision or throughput.
+on CPU or GPU. Float64 remains the default and the accuracy reference. The
+float32 kernel combines cross sections with bulk columns or densities in log
+space before exponentiation. It also keeps the layer thicknesses from
+hydrostatic integration directly and uses them to form chord lengths, so small
+thicknesses survive rounding of planetary radii.
+
+### Resident GPU transit
+
+Set `device="gpu"` when constructing `Radtran` to select the first JAX GPU.
+Resident opacity tables are transferred during setup. The wavelength and
+depth arrays returned by `spectrum` stay on `rt.device`. Streamed opacities
+use the CPU.
+
+Use `jax.vmap` to map over the atmospheric fields that vary across a batch.
+Each spectrum processes wavelengths in parallel within a tile. For example,
+if only the temperature profiles vary and `temperatures` has shape
+`(batch, level)`:
+
+```python
+import jax
+
+rt = Radtran("opacities.h5", ["N2", "CO2"], [28.0, 44.0], tile_size=512, device="gpu")
+
+def depth_at_temperature(temperature):
+    profile = atmosphere._replace(temperatures=temperature)
+    return rt.spectrum(profile, planet, star=star)[1]
+
+depths = jax.jit(jax.vmap(depth_at_temperature))(temperatures)
+```
+
+On the Tesla V100, the `picaso-jax` Conda environment can use JAX 0.12.0.1
+with CUDA 12.9. To select the CUDA 12 build for that workstation, run:
+
+```bash
+conda install -n picaso-jax --override-channels -c conda-forge \
+  'cuda-version=12' 'jaxlib=*=*cuda12*'
+```
+
+Run the GPU parity tests with both JAX platforms enabled:
+
+```bash
+JAX_ENABLE_X64=1 JAX_PLATFORMS=cuda,cpu python -m pytest -q tests/experimental_jax/test_gpu.py
+```

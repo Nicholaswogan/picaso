@@ -1,0 +1,14 @@
+name: picaso-jax
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - numpy>=2
+  - jax>=0.4.26
+  - scipy
+  - numba
+  - h5py
+  - matplotlib
+  - tqdm
+  - pytest

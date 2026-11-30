@@ -42,18 +42,19 @@ class Star(NamedTuple):
 
 
 class Radtran:
-    """CPU transit solver using resampled HDF5 opacities.
+    """Transit solver using resampled HDF5 opacities.
 
     Enable JAX float64 (for example with JAX_ENABLE_X64=1) for the default
     precision. Experimental float32 is available with resident tables.
     The species list and molecular weights in atomic mass units are fixed
     at setup. The opacity mode controls whether tables are preloaded or read
-    a wavelength tile at a time.
+    a wavelength tile at a time. Select ``device="gpu"`` to load resident
+    tables and compute spectra on the first GPU. The default is ``"cpu"``.
     """
 
     def __init__(self, opacity_filename, species, molecular_weights, *,
                  wavelength_range=None, tile_size=1024, include_rayleigh=True,
-                 opacity_mode="resident", precision="float64"):
+                 opacity_mode="resident", precision="float64", device="cpu"):
         if precision not in ("float32", "float64"):
             raise ValueError("precision must be 'float32' or 'float64'")
         if precision == "float32" and opacity_mode == "streamed":
@@ -66,14 +67,18 @@ class Radtran:
             raise ValueError("tile_size must be positive")
         if opacity_mode not in ("resident", "streamed"):
             raise ValueError("opacity_mode must be 'resident' or 'streamed'")
+        if device not in ("cpu", "gpu"):
+            raise ValueError("device must be 'cpu' or 'gpu'")
+        if device == "gpu" and opacity_mode == "streamed":
+            raise ValueError("GPU execution requires resident opacities")
         species = tuple(species)
         weights = np.asarray(molecular_weights, dtype=np.float64)
         if (not species or len(set(species)) != len(species) or weights.shape != (len(species),)
                 or not np.all(np.isfinite(weights)) or np.any(weights <= 0)):
             raise ValueError("provide unique species with one finite positive molecular weight each")
-        source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
         self._species = species
-        self._cpu = jax.devices("cpu")[0]
+        self._device = jax.devices(device)[0]
+        source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
         self.wavelength, self._axes, self._species_mu, self._encoding = self._put_inputs(
             (source.wavelength, source.axes, weights, source.encoding),
         )
@@ -92,7 +97,12 @@ class Radtran:
                 return array.astype(self._dtype, copy=False)
             return array
 
-        return jax.device_put(jax.tree_util.tree_map(cast, inputs), self._cpu)
+        return jax.device_put(jax.tree_util.tree_map(cast, inputs), self._device)
+
+    @property
+    def device(self):
+        """JAX device that holds the opacity data and spectra."""
+        return self._device
 
     @property
     def species(self):
@@ -108,14 +118,15 @@ class Radtran:
         The reference pressure lies within the grid and is rounded up to a
         grid level. Its discrete anchor has zero derivative within a cell.
         Resident spectra support JAX transformations such as jit, grad, and
-        vmap. Streamed spectra run a host I/O loop and are called eagerly.
+        vmap. Both outputs stay on the selected device. Streamed spectra run
+        a host I/O loop and are called eagerly.
         """
         if (not isinstance(atmosphere, Atmosphere)
                 or not isinstance(planet, Planet)
                 or not isinstance(star, Star)):
             raise TypeError("spectrum expects Atmosphere, Planet, and Star inputs")
         pressure, temperature, mixing, radius, mass, star_radius, reference = (
-            jnp.asarray(value, dtype=self._dtype) for value in (
+            jax.device_put(jnp.asarray(value, dtype=self._dtype), self._device) for value in (
                 atmosphere.pressures, atmosphere.temperatures, atmosphere.mixing_ratios,
                 planet.radius, planet.mass, star.radius, atmosphere.reference_pressure,
             )
@@ -140,17 +151,17 @@ class Radtran:
             raise TypeError("streamed spectra use host HDF5 I/O and require an eager call")
         atmosphere, geometry, interpolation = prepare_spectrum(self._axes, self._species_mu, *inputs)
         rows, packed = select_opacity_rows(interpolation)
-        prepared = atmosphere, geometry, jax.device_put(packed, self._cpu)
+        prepared = atmosphere, geometry, jax.device_put(packed, self._device)
         tile = self._source.allocate_packed(self._tile_size, rows)
         depth = np.empty(self.wavelength.shape, dtype=np.float64)
         with self._source.open() as file:
             for start in range(0, self.wavelength.size, self._tile_size):
                 count = self._source.read_packed(file, start, tile, rows)
-                result = transit_tile(jax.device_put(tile, self._cpu), self._axes,
+                result = transit_tile(jax.device_put(tile, self._device), self._axes,
                                       prepared, 0, self._tile_size, self._encoding)
                 # Synchronize before the next read overwrites the host tile.
                 depth[start:start + count] = np.asarray(result)[:count]
-        return jax.device_put(depth, self._cpu)
+        return jax.device_put(depth, self._device)
 
 
 __all__ = ["Atmosphere", "Planet", "Radtran", "Star"]
