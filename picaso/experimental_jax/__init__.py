@@ -13,6 +13,8 @@ from .transmission import _R_EARTH_CGS, prepare_spectrum, resident_spectrum, tra
 
 _M_EARTH_CGS = 5.972167867791379e27
 _R_SUN_CGS = 6.957e10
+# Partial unrolling reduces GPU loop overhead while bounding compilation cost.
+_GPU_HYDROSTATIC_UNROLL = 10
 
 
 class Atmosphere(NamedTuple):
@@ -78,6 +80,7 @@ class Radtran:
             raise ValueError("provide unique species with one finite positive molecular weight each")
         self._species = species
         self._device = jax.devices(device)[0]
+        self._hydrostatic_unroll = _GPU_HYDROSTATIC_UNROLL if device == "gpu" else 1
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
         self.wavelength, self._axes, self._species_mu, self._encoding = self._put_inputs(
             (source.wavelength, source.axes, weights, source.encoding),
@@ -141,7 +144,8 @@ class Radtran:
                   mass * _M_EARTH_CGS, star_radius * _R_SUN_CGS, reference)
         if self._source is None:
             depth = resident_spectrum(self._tables, self._axes, self._species_mu,
-                                      self.wavelength, *inputs, self._tile_size, self._encoding)
+                                      self.wavelength, *inputs, self._tile_size, self._encoding,
+                                      self._hydrostatic_unroll)
         else:
             depth = self._streamed_spectrum(inputs)
         return self.wavelength, depth

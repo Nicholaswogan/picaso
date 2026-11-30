@@ -36,7 +36,8 @@ class PreparedAtmosphere(NamedTuple):
     opacity_factors: Optional[_OpacityFactors] = None
 
 
-def prepare_atmosphere(pressure_bar, temperature, mixing, species_mu, radius, mass, reference_bar):
+def prepare_atmosphere(pressure_bar, temperature, mixing, species_mu, radius, mass, reference_bar,
+                       hydrostatic_unroll=1):
     scaled = pressure_bar.dtype == jnp.float32
     pressure = pressure_bar * 1e6
     mixing = mixing / mixing.sum(axis=0)
@@ -60,10 +61,11 @@ def prepare_atmosphere(pressure_bar, temperature, mixing, species_mu, radius, ma
         return r - dz, (r, dz)
 
     deepest_radius, (upper_r, upper_dz) = lax.scan(
-        step, initial, (kT_over_mass[:-1], log_steps, index >= anchor),
+        step, initial, (kT_over_mass[:-1], log_steps, index >= anchor), unroll=hydrostatic_unroll,
     )
     highest_radius, (lower_r, lower_dz) = lax.scan(
         step, initial, (kT_over_mass[1:], -log_steps, index < anchor), reverse=True,
+        unroll=hydrostatic_unroll,
     )
     levels = jnp.arange(pressure.size)
     radii = jnp.where(levels < anchor, jnp.concatenate((highest_radius[None], lower_r)),
@@ -214,11 +216,11 @@ def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding
     return tau
 
 
-@jax.jit
+@partial(jax.jit, static_argnames=("hydrostatic_unroll",))
 def prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
-                     radius, mass, star_radius, reference):
+                     radius, mass, star_radius, reference, hydrostatic_unroll=1):
     atmosphere = prepare_atmosphere(pressure, temperature, mixing, species_mu,
-                                    radius, mass, reference)
+                                    radius, mass, reference, hydrostatic_unroll)
     return atmosphere, prepare_geometry(atmosphere, star_radius), prepare_interpolation(axes, atmosphere)
 
 
@@ -229,11 +231,12 @@ def transit_tile(tables, axes, prepared, start, width, encoding=None):
     return solve_tile(tau, geometry)
 
 
-@partial(jax.jit, static_argnames=("tile_size",))
+@partial(jax.jit, static_argnames=("tile_size", "hydrostatic_unroll"))
 def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperature,
-                      mixing, radius, mass, star_radius, reference, tile_size, encoding):
+                      mixing, radius, mass, star_radius, reference, tile_size, encoding,
+                      hydrostatic_unroll=1):
     prepared = prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
-                                radius, mass, star_radius, reference)
+                                radius, mass, star_radius, reference, hydrostatic_unroll)
     starts = jnp.arange(tables.rayleigh.shape[-1] // tile_size) * tile_size
 
     @jax.checkpoint
