@@ -120,3 +120,23 @@ def test_streamed_spectrum_reports_transform_boundary(opacity_file, atmosphere):
     pressure, temperature, mixing = atmosphere
     with pytest.raises(TypeError, match="host HDF5 I/O"):
         jax.jit(lambda t: _spectrum(model, pressure, t, mixing))(temperature)
+
+
+@pytest.mark.parametrize("chunk, streamed_width", [(None, 5), (3, 3), ((3, 4), 5), ((3, None), 5)])
+def test_recommended_cpu_tiles(opacity_file, atmosphere, chunk, streamed_width):
+    args = (opacity_file("log10_uint16", wavelength_chunk=chunk), ["N2", "CO2"], [28., 44.])
+    options = dict(wavelength_range=(0.75, 1.75))
+    resident = Radtran(*args, **options)
+    streamed = Radtran(*args, **options, opacity_mode="streamed")
+
+    assert resident.tile_size == 5
+    assert streamed.tile_size == streamed_width
+    np.testing.assert_allclose(_spectrum(streamed, *atmosphere), _spectrum(resident, *atmosphere), rtol=2e-13)
+
+
+@pytest.mark.parametrize("chunk, streamed_width", [(None, 4096), (5000, 5000)])
+def test_recommended_cpu_tile_width_on_a_large_grid(opacity_file, chunk, streamed_width):
+    filename = opacity_file(wavelength_chunk=chunk, wavelength_count=5001)
+    args = (filename, ["N2", "CO2"], [28., 44.])
+    assert Radtran(*args, include_rayleigh=False).tile_size == 4096
+    assert Radtran(*args, include_rayleigh=False, opacity_mode="streamed").tile_size == streamed_width

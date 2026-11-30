@@ -13,6 +13,7 @@ from .transmission import _R_EARTH_CGS, prepare_spectrum, resident_spectrum, tra
 
 _M_EARTH_CGS = 5.972167867791379e27
 _R_SUN_CGS = 6.957e10
+_DEFAULT_TILE_SIZE = 4096
 # Partial unrolling reduces GPU loop overhead while bounding compilation cost.
 _GPU_HYDROSTATIC_UNROLL = 10
 
@@ -52,10 +53,12 @@ class Radtran:
     at setup. The opacity mode controls whether tables are preloaded or read
     a wavelength tile at a time. Select ``device="gpu"`` to load resident
     tables and compute spectra on the first GPU. The default is ``"cpu"``.
+    The default ``tile_size="recommended"`` selects a width for the opacity
+    mode and device at setup. GPU uses the full selected wavelength grid.
     """
 
     def __init__(self, opacity_filename, species, molecular_weights, *,
-                 wavelength_range=None, tile_size=1024, include_rayleigh=True,
+                 wavelength_range=None, tile_size="recommended", include_rayleigh=True,
                  opacity_mode="resident", precision="float64", device="cpu"):
         if precision not in ("float32", "float64"):
             raise ValueError("precision must be 'float32' or 'float64'")
@@ -64,9 +67,13 @@ class Radtran:
         if precision == "float64" and not jax.config.x64_enabled:
             raise ValueError("Radtran requires JAX float64. Set JAX_ENABLE_X64=1 before setup.")
         self._dtype = np.dtype(precision)
-        tile_size = operator.index(tile_size)
-        if tile_size <= 0:
-            raise ValueError("tile_size must be positive")
+        if isinstance(tile_size, str):
+            if tile_size != "recommended":
+                raise ValueError("tile_size must be a positive integer or 'recommended'")
+        else:
+            tile_size = operator.index(tile_size)
+            if tile_size <= 0:
+                raise ValueError("tile_size must be positive")
         if opacity_mode not in ("resident", "streamed"):
             raise ValueError("opacity_mode must be 'resident' or 'streamed'")
         if device not in ("cpu", "gpu"):
@@ -82,6 +89,8 @@ class Radtran:
         self._device = jax.devices(device)[0]
         self._hydrostatic_unroll = _GPU_HYDROSTATIC_UNROLL if device == "gpu" else 1
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
+        if tile_size == "recommended":
+            tile_size = self._recommended_tile_size(source, opacity_mode, device)
         self.wavelength, self._axes, self._species_mu, self._encoding = self._put_inputs(
             (source.wavelength, source.axes, weights, source.encoding),
         )
@@ -93,6 +102,14 @@ class Radtran:
             with source.open() as file:
                 source.read(file, 0, tables)
             self._tables = self._put_inputs(tables)
+
+    @staticmethod
+    def _recommended_tile_size(source, opacity_mode, device):
+        if opacity_mode == "streamed":
+            return source.wavelength_chunk_size or _DEFAULT_TILE_SIZE
+        if device == "gpu":
+            return source.wavelength.size
+        return _DEFAULT_TILE_SIZE
 
     def _put_inputs(self, inputs):
         def cast(array):
@@ -106,6 +123,11 @@ class Radtran:
     def device(self):
         """JAX device that holds the opacity data and spectra."""
         return self._device
+
+    @property
+    def tile_size(self):
+        """Resolved number of wavelengths per calculation tile."""
+        return self._tile_size
 
     @property
     def species(self):

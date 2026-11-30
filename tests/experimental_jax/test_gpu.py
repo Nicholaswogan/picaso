@@ -15,12 +15,14 @@ def gpu():
     return devices[0]
 
 
-@pytest.mark.parametrize("precision", ["float64", "float32"])
-def test_resident_gpu_transit(gpu, precision, opacity_file, atmosphere):
+@pytest.mark.parametrize("precision,tile_size", [("float64", 3), ("float32", None)])
+def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmosphere):
     args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28., 44.])
     reference = Radtran(*args, tile_size=3)
-    model = Radtran(*args, tile_size=3, device="gpu", precision=precision)
+    options = {} if tile_size is None else {"tile_size": tile_size}
+    model = Radtran(*args, device="gpu", precision=precision, **options)
     assert model.device == gpu
+    assert model.tile_size == (model.wavelength.size if tile_size is None else tile_size)
     assert all(table.device == gpu for table in model._tables)
     assert model._tables.molecular.dtype == model._tables.continuum.dtype == np.uint16
 

@@ -186,7 +186,7 @@ Install the optional dependency with `python -m pip install -e '.[jax]'` and set
 ```python
 from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star
 
-rt = Radtran("opacities.h5", ["N2", "CO2"], [28.0, 44.0], tile_size=512)
+rt = Radtran("opacities.h5", ["N2", "CO2"], [28.0, 44.0])
 atmosphere = Atmosphere(
     pressures=[0.01, 0.1, 1.0],
     temperatures=[230.0, 250.0, 275.0],
@@ -223,6 +223,13 @@ sections per tile. This initial streamed mode runs eagerly, and caching and
 end-to-end streamed differentiation are later milestones. Use resident mode
 for transformations of `Radtran.spectrum` such as `jax.jit` and `jax.grad`.
 
+`tile_size="recommended"` is the default. Inspect the resolved width with
+`rt.tile_size`. Resident CPU uses 4,096 wavelengths. Streamed CPU uses the
+shared HDF5 wavelength chunk width when every selected molecular and
+continuum dataset has the same width, and 4,096 otherwise. The tile width is
+clipped to the number of selected wavelengths. Pass a positive integer to
+override the recommendation.
+
 Use `Radtran(..., precision="float32")` to test single-precision resident transit
 on CPU or GPU. Float64 remains the default and the accuracy reference. The
 float32 kernel combines cross sections with bulk columns or densities in log
@@ -237,6 +244,10 @@ Resident opacity tables are transferred during setup. The wavelength and
 depth arrays returned by `spectrum` stay on `rt.device`. Streamed opacities
 use the CPU.
 
+With `tile_size="recommended"`, resident GPU uses all selected wavelengths
+in a single tile. Pass a smaller integer tile size if the calculation needs
+less GPU memory, for example for a large batch or a gradient.
+
 Use `jax.vmap` to map over the atmospheric fields that vary across a batch.
 Each spectrum processes wavelengths in parallel within a tile. For example,
 if only the temperature profiles vary and `temperatures` has shape
@@ -245,7 +256,7 @@ if only the temperature profiles vary and `temperatures` has shape
 ```python
 import jax
 
-rt = Radtran("opacities.h5", ["N2", "CO2"], [28.0, 44.0], tile_size=512, device="gpu")
+rt = Radtran("opacities.h5", ["N2", "CO2"], [28.0, 44.0], device="gpu")
 
 def depth_at_temperature(temperature):
     profile = atmosphere._replace(temperatures=temperature)

@@ -193,10 +193,12 @@ class ResampledOpacitySource:
                 primary_species.append(species_index[primary])
                 secondary_species.append(species_index.get(secondary, -1))
 
+            datasets = [file[table.name] for table in (*self._molecular, *self._continuum)]
             read_encoded = storage == "log10_uint16" and all(
-                np.can_cast(file[table.name].dtype, np.uint16, casting="equiv")
-                for table in (*self._molecular, *self._continuum)
+                np.can_cast(dataset.dtype, np.uint16, casting="equiv") for dataset in datasets
             )
+            chunks = {dataset.chunks[-1] if dataset.chunks is not None else None for dataset in datasets}
+            self.wavelength_chunk_size = chunks.pop() if len(chunks) == 1 else None
 
         self._start = start
         self.wavelength = wavelength[start:stop].copy()

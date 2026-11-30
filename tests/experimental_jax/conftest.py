@@ -25,7 +25,9 @@ def atmosphere():
 
 @pytest.fixture
 def opacity_file(tmp_path):
-    def write(storage="log10_float32", empty=False):
+    def write(storage="log10_float32", empty=False, wavelength_chunk=None, wavelength_count=7):
+        if not isinstance(wavelength_chunk, tuple):
+            wavelength_chunk = (wavelength_chunk, wavelength_chunk)
         path = tmp_path / f"{storage}.h5"
         with h5py.File(path, "w") as file:
             header = file.create_group("header")
@@ -38,7 +40,7 @@ def opacity_file(tmp_path):
             header["pressure"] = [0.001, 0.1, 1.5]
             header["temperature"] = [180., 275., 370.]
             header["continuum_temperatures"] = [] if empty else [180., 370.]
-            header["wavelength"] = np.linspace(0.5, 2.0, 7)
+            header["wavelength"] = np.linspace(0.5, 2.0, wavelength_count)
             names = h5py.string_dtype()
             header.create_dataset("molecular_names", data=[] if empty else ["CO2"], dtype=names)
             header.create_dataset("continuum_names", data=[] if empty else ["N2-N2", "N2-xs"], dtype=names)
@@ -46,16 +48,18 @@ def opacity_file(tmp_path):
             con = file.create_group("continuum")
 
             def table(group, name, log_values):
+                chunk = wavelength_chunk[0 if group is mol else 1]
+                chunks = (1,) * (log_values.ndim - 1) + (chunk,) if chunk is not None else None
                 if storage == "log10_uint16":
                     low, high = log_values.min(), log_values.max()
                     encoded = np.rint((log_values - low) * (65535 / (high - low))).astype("u2")
-                    dataset = group.create_dataset(name, data=encoded)
+                    dataset = group.create_dataset(name, data=encoded, chunks=chunks)
                     dataset.attrs.update(y_min=low, y_max=high)
                     return dataset
-                return group.create_dataset(name, data=log_values.astype("f4"))
+                return group.create_dataset(name, data=log_values.astype("f4"), chunks=chunks)
 
             if not empty:
-                variation = np.linspace(-0.4, 0.4, 7)
+                variation = np.linspace(-0.4, 0.4, wavelength_count)
                 p, t = np.indices((3, 3))
                 table(mol, "CO2", -25 + 0.4 * p[..., None] + 0.25 * t[..., None] + variation)
                 cia = table(con, "N2-N2", -7 + np.array([[0.], [0.8]]) + variation)
