@@ -83,6 +83,33 @@ def test_float32_preserves_sub_ulp_layer_thickness():
         np.testing.assert_allclose(x, y, rtol=3e-5, atol=0)
 
 
+@pytest.mark.parametrize("reference", [1e-6, 0.012, 1.0])
+@pytest.mark.parametrize("dtype, tolerance", [(np.float32, 1e-6), (np.float64, 2e-14)])
+def test_isothermal_hydrostatic_radii(reference, dtype, tolerance):
+    pressure = np.geomspace(1e-6, 1., 61).astype(dtype)
+    radius, mass, temperature, mu = 2.55e9, 3.6e28, 800., 2.3
+    prepared = jax.jit(prepare_atmosphere)(*(jnp.asarray(x, dtype=dtype) for x in (
+        pressure, np.full(pressure.size, temperature), np.ones((1, pressure.size)),
+        [mu], radius, mass, reference,
+    )))
+    anchor = np.searchsorted(pressure, dtype(reference))
+    pressure = pressure.astype(np.float64)
+    coefficient = 1.380649e-16 * temperature / (6.67430e-8 * mass * mu * 1.66053906660e-24)
+    inverse_radius = 1 / radius + coefficient * np.log(pressure / pressure[anchor])
+    expected_thickness = coefficient * np.log(pressure[1:] / pressure[:-1])
+    expected_thickness /= inverse_radius[:-1] * inverse_radius[1:]
+    np.testing.assert_allclose(prepared.radius, 1 / inverse_radius, rtol=tolerance)
+    np.testing.assert_allclose(prepared.layer_dz, expected_thickness, rtol=tolerance)
+
+
+def test_transit_with_no_finite_hydrostatic_solution(opacity_file):
+    model = Radtran(opacity_file(empty=True), ["N2"], [28.], include_rayleigh=False)
+    pressure = np.geomspace(1e-6, 1., 61)
+    profile = Atmosphere(pressure, np.full_like(pressure, 1500.), np.ones((1, pressure.size)))
+    _, depth = model.spectrum(profile, Planet(4., 0.1), star=Star(1.))
+    assert np.isnan(depth).all()
+
+
 def test_float32_optically_thick_transit_has_finite_gradient(opacity_file, atmosphere):
     filename = opacity_file()
     with h5py.File(filename, "r+") as file:

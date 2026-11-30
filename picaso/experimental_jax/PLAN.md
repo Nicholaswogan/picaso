@@ -237,6 +237,13 @@ space before exponentiation. It also keeps the layer thicknesses from
 hydrostatic integration directly and uses them to form chord lengths, so small
 thicknesses survive rounding of planetary radii.
 
+Hydrostatic preparation integrates reciprocal radius with a cumulative sum
+over log-pressure intervals. With spherical gravity, each increment depends
+on temperature and molecular mass at the endpoint nearer the reference level.
+This integrates each interval exactly for those fixed values and lets JAX
+compute the increments in parallel. Profiles that reach zero reciprocal
+radius have no finite hydrostatic solution and return NaN depths.
+
 ### Resident GPU transit
 
 Set `device="gpu"` when constructing `Radtran` to select the first JAX GPU.

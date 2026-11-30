@@ -14,8 +14,6 @@ from .transmission import _R_EARTH_CGS, prepare_spectrum, resident_spectrum, tra
 _M_EARTH_CGS = 5.972167867791379e27
 _R_SUN_CGS = 6.957e10
 _DEFAULT_TILE_SIZE = 4096
-# Partial unrolling reduces GPU loop overhead while bounding compilation cost.
-_GPU_HYDROSTATIC_UNROLL = 10
 # Cap the number of opacity contributions in each unrolled group.
 _GPU_OPACITY_UNROLL = 9
 
@@ -89,7 +87,6 @@ class Radtran:
             raise ValueError("provide unique species with one finite positive molecular weight each")
         self._species = species
         self._device = jax.devices(device)[0]
-        self._hydrostatic_unroll = _GPU_HYDROSTATIC_UNROLL if device == "gpu" else 1
         self._opacity_unroll = _GPU_OPACITY_UNROLL if device == "gpu" else 1
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
         if tile_size == "recommended":
@@ -145,6 +142,8 @@ class Radtran:
         positive totals per level. Radii and mass must be positive.
         The reference pressure lies within the grid and is rounded up to a
         grid level. Its discrete anchor has zero derivative within a cell.
+        Profiles that extend beyond a finite hydrostatic solution return NaN
+        transit depths.
         Resident spectra support JAX transformations such as jit, grad, and
         vmap. Both outputs stay on the selected device. Streamed spectra run
         a host I/O loop and are called eagerly.
@@ -170,7 +169,7 @@ class Radtran:
         if self._source is None:
             depth = resident_spectrum(self._tables, self._axes, self._species_mu,
                                       self.wavelength, *inputs, self._tile_size, self._encoding,
-                                      self._hydrostatic_unroll, self._opacity_unroll)
+                                      self._opacity_unroll)
         else:
             depth = self._streamed_spectrum(inputs)
         return self.wavelength, depth

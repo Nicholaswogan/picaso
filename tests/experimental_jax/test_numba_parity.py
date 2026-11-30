@@ -34,4 +34,6 @@ def test_transit_matches_experimental(opacity_file, atmosphere, storage, referen
         Planet(radius=1.1, mass=1.3), star=Star(radius=0.95),
     )
     np.testing.assert_array_equal(wavelength, expected.wavelength_um)
-    np.testing.assert_allclose(depth, expected.rprs2, rtol=3e-12)
+    # The Numba solver uses an Euler step in radius. This coarse fixture
+    # differs by up to 0.0018 ppm with reciprocal-radius integration.
+    np.testing.assert_allclose(depth, expected.rprs2, rtol=0, atol=2e-9)
