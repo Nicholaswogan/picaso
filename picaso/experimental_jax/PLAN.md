@@ -222,3 +222,11 @@ reuse compiled kernels. The driver computes Rayleigh cross
 sections per tile. This initial streamed mode runs eagerly, and caching and
 end-to-end streamed differentiation are later milestones. Use resident mode
 for transformations of `Radtran.spectrum` such as `jax.jit` and `jax.grad`.
+
+Use `Radtran(..., precision="float32")` to test single-precision resident transit
+on CPU. Float64 remains the default. The float32 kernel combines cross sections
+with bulk columns or densities in log space before exponentiation. It also
+keeps the layer thicknesses from hydrostatic integration directly and uses them
+to form chord lengths, so small thicknesses survive rounding of planetary radii.
+Use float64 as the accuracy reference, and repeat the comparisons on the
+target GPU before drawing conclusions about GPU precision or throughput.

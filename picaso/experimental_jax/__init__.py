@@ -9,10 +9,9 @@ from jax.typing import ArrayLike
 import numpy as np
 
 from .opacities import ResampledOpacitySource, select_opacity_rows
-from .transmission import prepare_spectrum, resident_spectrum, transit_tile
+from .transmission import _R_EARTH_CGS, prepare_spectrum, resident_spectrum, transit_tile
 
 _M_EARTH_CGS = 5.972167867791379e27
-_R_EARTH_CGS = 6.3781e8
 _R_SUN_CGS = 6.957e10
 
 
@@ -43,9 +42,10 @@ class Star(NamedTuple):
 
 
 class Radtran:
-    """Float64 CPU transit solver using resampled HDF5 opacities.
+    """CPU transit solver using resampled HDF5 opacities.
 
-    Enable JAX float64 (for example with JAX_ENABLE_X64=1) before setup.
+    Enable JAX float64 (for example with JAX_ENABLE_X64=1) for the default
+    precision. Experimental float32 is available with resident tables.
     The species list and molecular weights in atomic mass units are fixed
     at setup. The opacity mode controls whether tables are preloaded or read
     a wavelength tile at a time.
@@ -53,9 +53,14 @@ class Radtran:
 
     def __init__(self, opacity_filename, species, molecular_weights, *,
                  wavelength_range=None, tile_size=1024, include_rayleigh=True,
-                 opacity_mode="resident"):
-        if not jax.config.x64_enabled:
+                 opacity_mode="resident", precision="float64"):
+        if precision not in ("float32", "float64"):
+            raise ValueError("precision must be 'float32' or 'float64'")
+        if precision == "float32" and opacity_mode == "streamed":
+            raise ValueError("experimental float32 currently requires resident opacities")
+        if precision == "float64" and not jax.config.x64_enabled:
             raise ValueError("Radtran requires JAX float64. Set JAX_ENABLE_X64=1 before setup.")
+        self._dtype = np.dtype(precision)
         tile_size = operator.index(tile_size)
         if tile_size <= 0:
             raise ValueError("tile_size must be positive")
@@ -69,8 +74,8 @@ class Radtran:
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
         self._species = species
         self._cpu = jax.devices("cpu")[0]
-        self.wavelength, self._axes, self._species_mu, self._encoding = jax.device_put(
-            (source.wavelength, source.axes, weights, source.encoding), self._cpu,
+        self.wavelength, self._axes, self._species_mu, self._encoding = self._put_inputs(
+            (source.wavelength, source.axes, weights, source.encoding),
         )
         self._tile_size = min(tile_size, self.wavelength.size)
         self._source = source if opacity_mode == "streamed" else None
@@ -79,7 +84,15 @@ class Radtran:
             tables = source.allocate(width)
             with source.open() as file:
                 source.read(file, 0, tables)
-            self._tables = jax.device_put(tables, self._cpu)
+            self._tables = self._put_inputs(tables)
+
+    def _put_inputs(self, inputs):
+        def cast(array):
+            if np.issubdtype(array.dtype, np.floating):
+                return array.astype(self._dtype, copy=False)
+            return array
+
+        return jax.device_put(jax.tree_util.tree_map(cast, inputs), self._cpu)
 
     @property
     def species(self):
@@ -102,7 +115,7 @@ class Radtran:
                 or not isinstance(star, Star)):
             raise TypeError("spectrum expects Atmosphere, Planet, and Star inputs")
         pressure, temperature, mixing, radius, mass, star_radius, reference = (
-            jnp.asarray(value, dtype=jnp.float64) for value in (
+            jnp.asarray(value, dtype=self._dtype) for value in (
                 atmosphere.pressures, atmosphere.temperatures, atmosphere.mixing_ratios,
                 planet.radius, planet.mass, star.radius, atmosphere.reference_pressure,
             )
