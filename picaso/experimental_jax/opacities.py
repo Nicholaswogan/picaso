@@ -7,7 +7,6 @@ import h5py
 import numpy as np
 
 _CIA_CONVERSION = 1.385277e-39
-_AVOGADRO = 6.02214076e23
 
 
 class OpacityAxes(NamedTuple):
@@ -19,10 +18,9 @@ class OpacityAxes(NamedTuple):
     continuum_secondary: np.ndarray
 
 
-class OpacityTile(NamedTuple):
+class OpacityTables(NamedTuple):
     molecular: np.ndarray
     continuum: np.ndarray
-    rayleigh: np.ndarray
 
 
 def _compact_rows(rows, *weights):
@@ -121,7 +119,7 @@ def _row_capacity(count, full_grid_size):
 class ResampledOpacitySource:
     """Resolve the opacity datasets and read decoded wavelength intervals."""
 
-    def __init__(self, filename, species, wavelength_range, include_rayleigh):
+    def __init__(self, filename, species, wavelength_range):
         self.filename = Path(filename).resolve()
         with self.open() as file:
             header = file["header"]
@@ -213,15 +211,6 @@ class ResampledOpacitySource:
                 ).reshape(-1, 2)
                 for tables in (self._molecular, self._continuum)
             )
-        self._nspecies = len(species)
-        self._rayleigh_species = []
-        if include_rayleigh:
-            from ..experimental.rayleigh import RAYLEIGH_MOLECULES, compute_sigma
-
-            self._rayleigh_species = [(i, name) for i, name in enumerate(species)
-                                      if name in RAYLEIGH_MOLECULES]
-            self._rayleigh_sigma = compute_sigma
-
         self.axes = OpacityAxes(
             np.log10(pressure), temperature, continuum_temperature,
             np.asarray(molecular_species, dtype=np.int32),
@@ -233,47 +222,37 @@ class ResampledOpacitySource:
         return h5py.File(self.filename, "r")
 
     def allocate(self, width):
-        return OpacityTile(
+        return OpacityTables(
             np.empty((len(self._molecular), self.axes.pressure_log10.size,
                       self.axes.temperature.size, width), dtype=self._opacity_dtype),
             np.empty((len(self._continuum), self.axes.continuum_temperature.size, width),
                      dtype=self._opacity_dtype),
-            np.empty((self._nspecies, width)),
         )
 
     def allocate_packed(self, width, rows):
         molecular, continuum = rows
-        return OpacityTile(
+        return OpacityTables(
             np.zeros((len(self._molecular), _row_capacity(
                 molecular.size, self.axes.pressure_log10.size * self.axes.temperature.size,
             ), width), dtype=self._opacity_dtype),
             np.zeros((len(self._continuum), _row_capacity(
                 continuum.size, self.axes.continuum_temperature.size,
             ), width), dtype=self._opacity_dtype),
-            np.empty((self._nspecies, width)),
         )
 
     def read(self, file, start, out):
         """Fill one buffer and return its valid wavelength count."""
-        count = min(out.rayleigh.shape[-1], self.wavelength.size - start)
+        count = min(out.molecular.shape[-1], self.wavelength.size - start)
         source = np.s_[..., self._start + start:self._start + start + count]
         destination = np.s_[..., :count]
         for tables, arrays in ((self._molecular, out.molecular), (self._continuum, out.continuum)):
             for table, values in zip(tables, arrays):
                 file[table.name].read_direct(values, source_sel=source, dest_sel=destination)
                 _finish_table_read(table, values, count)
-        self._fill_rayleigh(start, count, out.rayleigh)
         return count
 
     def read_packed(self, file, start, out, rows):
-        count = min(out.rayleigh.shape[-1], self.wavelength.size - start)
+        count = min(out.molecular.shape[-1], self.wavelength.size - start)
         _read_packed_tables(file, self._molecular, out.molecular, rows[0], self._start + start, count)
         _read_packed_tables(file, self._continuum, out.continuum, rows[1], self._start + start, count)
-        self._fill_rayleigh(start, count, out.rayleigh)
         return count
-
-    def _fill_rayleigh(self, start, count, rayleigh):
-        rayleigh.fill(0.0)
-        for i, name in self._rayleigh_species:
-            self._rayleigh_sigma(name, self.wavelength[start:start + count], rayleigh[i, :count])
-            rayleigh[i, :count] /= _AVOGADRO

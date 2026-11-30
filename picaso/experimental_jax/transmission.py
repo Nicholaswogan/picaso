@@ -15,6 +15,12 @@ _LOG10 = log(10.0)
 _R_EARTH_CGS = 6.3781e8
 
 
+class OpacityTile(NamedTuple):
+    molecular: jax.Array
+    continuum: jax.Array
+    rayleigh: jax.Array
+
+
 class _OpacityFactors(NamedTuple):
     mixing: jax.Array
     log_column: jax.Array

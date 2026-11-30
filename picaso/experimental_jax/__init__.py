@@ -9,7 +9,8 @@ from jax.typing import ArrayLike
 import numpy as np
 
 from .opacities import ResampledOpacitySource, select_opacity_rows
-from .transmission import _R_EARTH_CGS, prepare_spectrum, resident_spectrum, transit_tile
+from .rayleigh import cross_sections
+from .transmission import OpacityTile, _R_EARTH_CGS, prepare_spectrum, resident_spectrum, transit_tile
 
 _M_EARTH_CGS = 5.972167867791379e27
 _R_SUN_CGS = 6.957e10
@@ -88,7 +89,8 @@ class Radtran:
         self._species = species
         self._device = jax.devices(device)[0]
         self._opacity_unroll = _GPU_OPACITY_UNROLL if device == "gpu" else 1
-        source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
+        self._include_rayleigh = include_rayleigh
+        source = ResampledOpacitySource(opacity_filename, species, wavelength_range)
         if tile_size == "recommended":
             tile_size = self._recommended_tile_size(source, opacity_mode, device)
         self.wavelength, self._axes, self._species_mu, self._encoding = self._put_inputs(
@@ -101,7 +103,8 @@ class Radtran:
             tables = source.allocate(width)
             with source.open() as file:
                 source.read(file, 0, tables)
-            self._tables = self._put_inputs(tables)
+            self._tables = OpacityTile(*self._put_inputs(tables),
+                                       self._rayleigh_tile(source.wavelength, width))
 
     @staticmethod
     def _recommended_tile_size(source, opacity_mode, device):
@@ -118,6 +121,15 @@ class Radtran:
             return array
 
         return jax.device_put(jax.tree_util.tree_map(cast, inputs), self._device)
+
+    def _rayleigh_tile(self, wavelength, width):
+        if not self._include_rayleigh:
+            with jax.default_device(self._device):
+                return jnp.zeros((len(self.species), width), dtype=self._dtype)
+        if wavelength.size < width:
+            # An infinite wavelength gives zero scattering in the padded columns.
+            wavelength = np.pad(wavelength, (0, width - wavelength.size), constant_values=np.inf)
+        return cross_sections(self._put_inputs(wavelength), self.species)
 
     @property
     def device(self):
@@ -185,8 +197,10 @@ class Radtran:
         with self._source.open() as file:
             for start in range(0, self.wavelength.size, self._tile_size):
                 count = self._source.read_packed(file, start, tile, rows)
-                result = transit_tile(jax.device_put(tile, self._device), self._axes,
-                                      prepared, 0, self._tile_size, self._encoding)
+                wavelength = self._source.wavelength[start:start + count]
+                tables = OpacityTile(*jax.device_put(tile, self._device),
+                                     self._rayleigh_tile(wavelength, self._tile_size))
+                result = transit_tile(tables, self._axes, prepared, 0, self._tile_size, self._encoding)
                 # Synchronize before the next read overwrites the host tile.
                 depth[start:start + count] = np.asarray(result)[:count]
         return jax.device_put(depth, self._device)

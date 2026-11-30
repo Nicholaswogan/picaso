@@ -207,9 +207,9 @@ This first implementation covers clear-sky transit with resampled molecular
 opacity, continua, and Rayleigh scattering. Both resident tables and streamed
 tiles preserve `uint16` opacity codes from quantized HDF5 files. The JAX kernel
 interpolates the codes with float64 weights, then applies the scale and offset.
-The initial Rayleigh setup reuses the existing host implementation. For
-single-core benchmarks, pin the process to one logical core before importing
-JAX. Run the focused tests with
+The JAX Rayleigh module generates cross sections once for resident opacities.
+For single-core benchmarks, pin the process to one logical core before
+importing JAX. Run the focused tests with
 `python -m pytest tests/experimental_jax`.
 
 Use `Radtran(..., opacity_mode="streamed")` to read the same HDF5 data one
@@ -218,8 +218,8 @@ call. The streamed driver identifies the molecular pressure–temperature and
 continuum temperature rows needed for interpolation once per atmosphere.
 It reads these rows into a reusable tile buffer, including for the last
 partial tile. The buffer uses bucketed row counts so nearby atmospheres can
-reuse compiled kernels. The driver computes Rayleigh cross
-sections per tile. This initial streamed mode runs eagerly, and caching and
+reuse compiled kernels. The driver computes Rayleigh cross sections in JAX
+for each tile. This initial streamed mode runs eagerly, and caching and
 end-to-end streamed differentiation are later milestones. Use resident mode
 for transformations of `Radtran.spectrum` such as `jax.jit` and `jax.grad`.
 
