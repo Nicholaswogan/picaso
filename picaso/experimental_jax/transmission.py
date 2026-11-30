@@ -170,7 +170,7 @@ def _log_interpolated(values, encoding, index):
     return values * scale + offset
 
 
-def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding):
+def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding, opacity_unroll=1):
     """Interpolate an opacity tile and form vertical depth."""
     molecular_interp, continuum_interp = interpolation
     molecular_encoding, continuum_encoding = (None, None) if encoding is None else encoding
@@ -209,10 +209,15 @@ def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding
         partner = jnp.where(secondary >= 0, atmosphere.species_density[secondary], 1.0)
         return tau + jnp.exp(log_sigma.T) * (primary * partner * atmosphere.layer_dz)
 
-    if tables.molecular.shape[0]:
-        tau = lax.fori_loop(0, tables.molecular.shape[0], add_molecular, tau)
-    if tables.continuum.shape[0]:
-        tau = lax.fori_loop(0, tables.continuum.shape[0], add_continuum, tau)
+    # Groups give XLA a chance to fuse several additions into one write of tau.
+    molecular_count = tables.molecular.shape[0]
+    continuum_count = tables.continuum.shape[0]
+    if molecular_count:
+        tau = lax.fori_loop(0, molecular_count, add_molecular, tau,
+                            unroll=min(opacity_unroll, molecular_count))
+    if continuum_count:
+        tau = lax.fori_loop(0, continuum_count, add_continuum, tau,
+                            unroll=min(opacity_unroll, continuum_count))
     return tau
 
 
@@ -224,24 +229,24 @@ def prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
     return atmosphere, prepare_geometry(atmosphere, star_radius), prepare_interpolation(axes, atmosphere)
 
 
-@partial(jax.jit, static_argnames=("width",))
-def transit_tile(tables, axes, prepared, start, width, encoding=None):
+@partial(jax.jit, static_argnames=("width", "opacity_unroll"))
+def transit_tile(tables, axes, prepared, start, width, encoding=None, opacity_unroll=1):
     atmosphere, geometry, interpolation = prepared
-    tau = opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding)
+    tau = opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding, opacity_unroll)
     return solve_tile(tau, geometry)
 
 
-@partial(jax.jit, static_argnames=("tile_size", "hydrostatic_unroll"))
+@partial(jax.jit, static_argnames=("tile_size", "hydrostatic_unroll", "opacity_unroll"))
 def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperature,
                       mixing, radius, mass, star_radius, reference, tile_size, encoding,
-                      hydrostatic_unroll=1):
+                      hydrostatic_unroll=1, opacity_unroll=1):
     prepared = prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
                                 radius, mass, star_radius, reference, hydrostatic_unroll)
     starts = jnp.arange(tables.rayleigh.shape[-1] // tile_size) * tile_size
 
     @jax.checkpoint
     def compute(start):
-        return transit_tile(tables, axes, prepared, start, tile_size, encoding)
+        return transit_tile(tables, axes, prepared, start, tile_size, encoding, opacity_unroll)
 
     tiled = lax.map(compute, starts)
     return tiled.reshape(-1)[:wavelength.size]

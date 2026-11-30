@@ -16,6 +16,8 @@ _R_SUN_CGS = 6.957e10
 _DEFAULT_TILE_SIZE = 4096
 # Partial unrolling reduces GPU loop overhead while bounding compilation cost.
 _GPU_HYDROSTATIC_UNROLL = 10
+# Cap the number of opacity contributions in each unrolled group.
+_GPU_OPACITY_UNROLL = 9
 
 
 class Atmosphere(NamedTuple):
@@ -88,6 +90,7 @@ class Radtran:
         self._species = species
         self._device = jax.devices(device)[0]
         self._hydrostatic_unroll = _GPU_HYDROSTATIC_UNROLL if device == "gpu" else 1
+        self._opacity_unroll = _GPU_OPACITY_UNROLL if device == "gpu" else 1
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
         if tile_size == "recommended":
             tile_size = self._recommended_tile_size(source, opacity_mode, device)
@@ -167,7 +170,7 @@ class Radtran:
         if self._source is None:
             depth = resident_spectrum(self._tables, self._axes, self._species_mu,
                                       self.wavelength, *inputs, self._tile_size, self._encoding,
-                                      self._hydrostatic_unroll)
+                                      self._hydrostatic_unroll, self._opacity_unroll)
         else:
             depth = self._streamed_spectrum(inputs)
         return self.wavelength, depth
