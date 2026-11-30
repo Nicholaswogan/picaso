@@ -81,18 +81,16 @@ def _describe_table(dataset, shape, storage, offset=0.0):
     return _Table(dataset.name, 1.0, offset)
 
 
-def _read_table(file, table, source, destination, out):
-    file[table.name].read_direct(out, source_sel=source, dest_sel=destination)
-    decoded = out[destination]
-    _decode_table(table, decoded)
-    out[..., decoded.shape[-1]:] = -300.0
-
-
-def _decode_table(table, decoded):
-    if table.scale != 1.0:
-        decoded *= table.scale
-    if table.offset:
-        decoded += table.offset
+def _finish_table_read(table, values, count):
+    if values.dtype == np.uint16:
+        values[..., count:] = 0
+    else:
+        decoded = values[..., :count]
+        if table.scale != 1.0:
+            decoded *= table.scale
+        if table.offset:
+            decoded += table.offset
+        values[..., count:] = -300.0
 
 
 def _read_packed_tables(file, tables, out, rows, start, count):
@@ -112,8 +110,7 @@ def _read_packed_tables(file, tables, out, rows, start, count):
     destination.select_hyperslab((0, 0), (1, 1), block=(rows.size, count))
     for table, values in zip(tables, out):
         file[table.name].id.read(destination, source, values)
-        _decode_table(table, values[:rows.size, :count])
-        values[:rows.size, count:] = -300.0
+        _finish_table_read(table, values[:rows.size], count)
 
 
 def _row_capacity(count, full_grid_size):
@@ -196,8 +193,24 @@ class ResampledOpacitySource:
                 primary_species.append(species_index[primary])
                 secondary_species.append(species_index.get(secondary, -1))
 
+            read_encoded = storage == "log10_uint16" and all(
+                np.can_cast(file[table.name].dtype, np.uint16, casting="equiv")
+                for table in (*self._molecular, *self._continuum)
+            )
+
         self._start = start
         self.wavelength = wavelength[start:stop].copy()
+        self.encoding = None
+        self._opacity_dtype = np.float64
+        if read_encoded:
+            self._opacity_dtype = np.uint16
+            # Store the affine transform to natural log for the final exp.
+            self.encoding = tuple(
+                np.log(10.0) * np.array(
+                    [(table.scale, table.offset) for table in tables], dtype=np.float64,
+                ).reshape(-1, 2)
+                for tables in (self._molecular, self._continuum)
+            )
         self._nspecies = len(species)
         self._rayleigh_species = []
         if include_rayleigh:
@@ -220,8 +233,9 @@ class ResampledOpacitySource:
     def allocate(self, width):
         return OpacityTile(
             np.empty((len(self._molecular), self.axes.pressure_log10.size,
-                      self.axes.temperature.size, width)),
-            np.empty((len(self._continuum), self.axes.continuum_temperature.size, width)),
+                      self.axes.temperature.size, width), dtype=self._opacity_dtype),
+            np.empty((len(self._continuum), self.axes.continuum_temperature.size, width),
+                     dtype=self._opacity_dtype),
             np.empty((self._nspecies, width)),
         )
 
@@ -230,10 +244,10 @@ class ResampledOpacitySource:
         return OpacityTile(
             np.zeros((len(self._molecular), _row_capacity(
                 molecular.size, self.axes.pressure_log10.size * self.axes.temperature.size,
-            ), width)),
+            ), width), dtype=self._opacity_dtype),
             np.zeros((len(self._continuum), _row_capacity(
                 continuum.size, self.axes.continuum_temperature.size,
-            ), width)),
+            ), width), dtype=self._opacity_dtype),
             np.empty((self._nspecies, width)),
         )
 
@@ -242,10 +256,10 @@ class ResampledOpacitySource:
         count = min(out.rayleigh.shape[-1], self.wavelength.size - start)
         source = np.s_[..., self._start + start:self._start + start + count]
         destination = np.s_[..., :count]
-        for table, values in zip(self._molecular, out.molecular):
-            _read_table(file, table, source, destination, values)
-        for table, values in zip(self._continuum, out.continuum):
-            _read_table(file, table, source, destination, values)
+        for tables, arrays in ((self._molecular, out.molecular), (self._continuum, out.continuum)):
+            for table, values in zip(tables, arrays):
+                file[table.name].read_direct(values, source_sel=source, dest_sel=destination)
+                _finish_table_read(table, values, count)
         self._fill_rayleigh(start, count, out.rayleigh)
         return count
 

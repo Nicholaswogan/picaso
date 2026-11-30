@@ -20,8 +20,9 @@ def test_transparent_atmosphere_returns_surface_depth(opacity_file, atmosphere, 
     np.testing.assert_allclose(actual, np.full(7, (6.3781e8 / 6.957e10)**2), rtol=1e-14)
 
 
-def test_tiles_batch_and_gradients_through_spectrum(opacity_file, atmosphere):
-    filename = opacity_file()
+@pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
+def test_tiles_batch_and_gradients_through_spectrum(opacity_file, atmosphere, storage):
+    filename = opacity_file(storage)
     tiled = Radtran(filename, ["N2", "CO2"], [28., 44.], tile_size=3, include_rayleigh=False)
     full = Radtran(filename, ["N2", "CO2"], [28., 44.], tile_size=7, include_rayleigh=False)
     pressure, temperature, mixing = atmosphere
@@ -87,18 +88,21 @@ def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage):
     np.testing.assert_allclose(actual, expected, rtol=2e-13)
 
 
-def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeypatch):
+@pytest.mark.parametrize("storage, dtype", [("log10_float32", np.float64), ("log10_uint16", np.uint16)])
+def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeypatch, storage, dtype):
     reads = []
     read = opacities._read_packed_tables
 
     def record(file, tables, out, rows, start, count):
+        assert out.dtype == dtype
         reads.append((tuple(rows), start, count))
         return read(file, tables, out, rows, start, count)
 
     monkeypatch.setattr(opacities, "_read_packed_tables", record)
-    args = (opacity_file(), ["N2", "CO2"], [28., 44.])
+    args = (opacity_file(storage), ["N2", "CO2"], [28., 44.])
     resident = Radtran(*args, tile_size=3)
     streamed = Radtran(*args, tile_size=3, opacity_mode="streamed")
+    assert resident._tables.molecular.dtype == resident._tables.continuum.dtype == dtype
     pressure, temperature, mixing = atmosphere
     # All layers lie beyond the upper temperature grid edge.
     hot = np.full_like(temperature, 400.0)

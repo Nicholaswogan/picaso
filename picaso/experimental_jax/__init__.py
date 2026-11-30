@@ -69,8 +69,8 @@ class Radtran:
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range, include_rayleigh)
         self._species = species
         self._cpu = jax.devices("cpu")[0]
-        self.wavelength, self._axes, self._species_mu = jax.device_put(
-            (source.wavelength, source.axes, weights), self._cpu,
+        self.wavelength, self._axes, self._species_mu, self._encoding = jax.device_put(
+            (source.wavelength, source.axes, weights, source.encoding), self._cpu,
         )
         self._tile_size = min(tile_size, self.wavelength.size)
         self._source = source if opacity_mode == "streamed" else None
@@ -117,7 +117,7 @@ class Radtran:
                   mass * _M_EARTH_CGS, star_radius * _R_SUN_CGS, reference)
         if self._source is None:
             depth = resident_spectrum(self._tables, self._axes, self._species_mu,
-                                      self.wavelength, *inputs, self._tile_size)
+                                      self.wavelength, *inputs, self._tile_size, self._encoding)
         else:
             depth = self._streamed_spectrum(inputs)
         return self.wavelength, depth
@@ -134,7 +134,7 @@ class Radtran:
             for start in range(0, self.wavelength.size, self._tile_size):
                 count = self._source.read_packed(file, start, tile, rows)
                 result = transit_tile(jax.device_put(tile, self._cpu), self._axes,
-                                      prepared, 0, self._tile_size)
+                                      prepared, 0, self._tile_size, self._encoding)
                 # Synchronize before the next read overwrites the host tile.
                 depth[start:start + count] = np.asarray(result)[:count]
         return jax.device_put(depth, self._cpu)
