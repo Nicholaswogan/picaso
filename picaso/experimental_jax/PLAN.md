@@ -27,11 +27,13 @@ establishing the single-core baseline, using the same numerical kernels.
 
 ## Contribution boundaries
 
-Keep changes within `picaso/experimental_jax/`, `tests/experimental_jax/`,
-and the GitHub Actions configuration under `.github/workflows/`. This keeps
-merges and rebases against upstream straightforward. Get explicit agreement
-before touching other paths, including core PICASO, the existing Numba
-experimental solver, and repository-wide packaging or configuration.
+Keep changes within these paths:
+
+- `picaso/experimental_jax/`
+- `tests/experimental_jax/`
+- `.github/workflows/experimental-jax.yml`
+
+Get explicit agreement before changing any other path.
 
 Include an AI co-author trailer in each commit made by an AI. For Codex, use
 `Co-authored-by: Codex <codex@openai.com>`.
