@@ -109,6 +109,15 @@ class Radtran:
     device : {"cpu", "gpu"}, optional
         Use the first JAX device on the selected backend. The default is
         "cpu". GPU execution requires resident opacities.
+    cpu_opacity_unroll : int or {"full"}, optional
+        Unroll factor for the molecular and continuum loops in resident
+        and streamed CPU calculations. The default is 1, which keeps the
+        loops rolled. A positive integer is capped at the number of
+        contributions in each loop. "full" unrolls both loops completely.
+        Full unrolling can substantially speed up repeated calculations
+        and gradients, depending on the JAX/XLA version, and can increase
+        compilation time as more opacity contributions are included.
+        This option only applies to CPU execution.
 
     Attributes
     ----------
@@ -124,7 +133,7 @@ class Radtran:
 
     def __init__(self, opacity_filename, species, molecular_weights=None, *,
                  wavelength_range=None, tile_size="recommended", include_rayleigh=True,
-                 opacity_mode="resident", precision="float64", device="cpu"):
+                 opacity_mode="resident", precision="float64", device="cpu", cpu_opacity_unroll=1):
         if precision not in ("float32", "float64"):
             raise ValueError("precision must be 'float32' or 'float64'")
         if precision == "float32" and opacity_mode == "streamed":
@@ -145,6 +154,15 @@ class Radtran:
             raise ValueError("device must be 'cpu' or 'gpu'")
         if device == "gpu" and opacity_mode == "streamed":
             raise ValueError("GPU execution requires resident opacities")
+        if isinstance(cpu_opacity_unroll, str):
+            if cpu_opacity_unroll != "full":
+                raise ValueError("cpu_opacity_unroll must be a positive integer or 'full'")
+        else:
+            if isinstance(cpu_opacity_unroll, (bool, np.bool_)):
+                raise TypeError("cpu_opacity_unroll must be a positive integer or 'full'")
+            cpu_opacity_unroll = operator.index(cpu_opacity_unroll)
+            if cpu_opacity_unroll <= 0:
+                raise ValueError("cpu_opacity_unroll must be positive")
         species = tuple(species)
         if not species or len(set(species)) != len(species):
             raise ValueError("provide a nonempty list of unique species")
@@ -161,9 +179,14 @@ class Radtran:
             raise ValueError("provide one finite positive molecular weight per species")
         self._species = species
         self._device = jax.devices(device)[0]
-        self._opacity_unroll = _GPU_OPACITY_UNROLL if device == "gpu" else 1
         self._include_rayleigh = include_rayleigh
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range)
+        if device == "gpu":
+            self._opacity_unroll = _GPU_OPACITY_UNROLL
+        else:
+            max_unroll = max(1, source.axes.molecular_species.size, source.axes.continuum_primary.size)
+            self._opacity_unroll = (max_unroll if cpu_opacity_unroll == "full"
+                                    else min(cpu_opacity_unroll, max_unroll))
         if tile_size == "recommended":
             tile_size = self._recommended_tile_size(source, opacity_mode, device)
         self.wavelength, self._axes, self._species_mu, self._encoding = self._put_inputs(
@@ -312,7 +335,7 @@ class Radtran:
                 tables = OpacityTile(*jax.device_put(tile, self._device),
                                      self._rayleigh_tile(wavelength, self._tile_size))
                 result = transit_tile(tables, self._axes, prepared, 0, self._tile_size, self._encoding,
-                                      mask=mask)
+                                      opacity_unroll=self._opacity_unroll, mask=mask)
                 # Synchronize before the next read overwrites the host tile.
                 depth[start:start + count] = np.asarray(result)[:count]
         return jax.device_put(depth, self._device)

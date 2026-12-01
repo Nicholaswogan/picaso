@@ -214,3 +214,41 @@ def test_recommended_cpu_tile_width_on_a_large_grid(opacity_file, chunk, streame
     args = (filename, ["N2", "CO2"], [28., 44.])
     assert Radtran(*args, include_rayleigh=False).tile_size == 4096
     assert Radtran(*args, include_rayleigh=False, opacity_mode="streamed").tile_size == streamed_width
+
+
+@pytest.mark.parametrize("mode", ["resident", "streamed"])
+@pytest.mark.parametrize("options, expected", [
+    ({}, 1),
+    ({"cpu_opacity_unroll": 2}, 2),
+    ({"cpu_opacity_unroll": 99}, 3),
+    ({"cpu_opacity_unroll": "full"}, 3),
+])
+def test_cpu_opacity_unroll(opacity_file, atmosphere, mode, options, expected, monkeypatch):
+    import picaso.experimental_jax as package
+
+    filename = opacity_file()
+    with h5py.File(filename, "r+") as file:
+        file.copy("continuum/N2-xs", "continuum/N2-xs-second")
+    model = Radtran(filename, ["N2", "CO2"], tile_size=3,
+                    include_rayleigh=False, opacity_mode=mode, **options)
+    assert model._opacity_unroll == expected
+    if mode == "resident":
+        return
+
+    used = []
+    tile = package.transit_tile
+
+    def record_unroll(*args, opacity_unroll, **kwargs):
+        used.append(opacity_unroll)
+        return tile(*args, opacity_unroll=opacity_unroll, **kwargs)
+
+    monkeypatch.setattr(package, "transit_tile", record_unroll)
+    _spectrum(model, *atmosphere)
+    assert used and set(used) == {expected}
+
+
+@pytest.mark.parametrize("unroll, error", [(0, ValueError), (-1, ValueError), ("auto", ValueError),
+                                          (1.5, TypeError), (True, TypeError)])
+def test_cpu_opacity_unroll_requires_positive_integer_or_full(opacity_file, unroll, error):
+    with pytest.raises(error):
+        Radtran(opacity_file(), ["N2", "CO2"], cpu_opacity_unroll=unroll)
