@@ -167,13 +167,17 @@ def _log_interpolated(values, encoding, index):
     return values * scale + offset
 
 
-def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding, opacity_unroll=1):
+def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding, opacity_unroll=1,
+                 mask=None):
     """Interpolate an opacity tile and form vertical depth."""
     molecular_interp, continuum_interp = interpolation
     molecular_encoding, continuum_encoding = (None, None) if encoding is None else encoding
     factors = atmosphere.opacity_factors
     rayleigh = lax.dynamic_slice_in_dim(tables.rayleigh, start, width, axis=-1)
-    tau = rayleigh.T @ atmosphere.species_column
+    rayleigh_columns = atmosphere.species_column
+    if mask is not None:
+        rayleigh_columns = jnp.where(mask.rayleigh[:, None], rayleigh_columns, 0.0)
+    tau = rayleigh.T @ rayleigh_columns
 
     def add_molecular(i, tau):
         rows, wp, wt = molecular_interp
@@ -185,6 +189,8 @@ def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding
             (1.0 - wt[:, None]) * at_t0 + wt[:, None] * at_t1, molecular_encoding, i,
         )
         species = axes.molecular_species[i]
+        if mask is not None:
+            log_sigma = jnp.where(mask.line[species], log_sigma, -jnp.inf)
         if factors is not None:
             # Combine exponents before exp, preserving the linear abundance factor.
             return tau + jnp.exp(log_sigma.T + factors.log_column) * factors.mixing[species]
@@ -198,6 +204,9 @@ def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding
         )
         primary_species = axes.continuum_primary[i]
         secondary = axes.continuum_secondary[i]
+        if mask is not None:
+            active = mask.continuum[primary_species] & ((secondary < 0) | mask.continuum[secondary])
+            log_sigma = jnp.where(active, log_sigma, -jnp.inf)
         if factors is not None:
             log_path = factors.log_density_path + jnp.where(secondary >= 0, factors.log_density, 0.0)
             partner = jnp.where(secondary >= 0, factors.mixing[secondary], 1.0)
@@ -227,23 +236,23 @@ def prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
 
 
 @partial(jax.jit, static_argnames=("width", "opacity_unroll"))
-def transit_tile(tables, axes, prepared, start, width, encoding=None, opacity_unroll=1):
+def transit_tile(tables, axes, prepared, start, width, encoding=None, opacity_unroll=1, mask=None):
     atmosphere, geometry, interpolation = prepared
-    tau = opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding, opacity_unroll)
+    tau = opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding, opacity_unroll, mask)
     return solve_tile(tau, geometry)
 
 
 @partial(jax.jit, static_argnames=("tile_size", "opacity_unroll"))
 def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperature,
                       mixing, radius, mass, star_radius, reference, tile_size, encoding,
-                      opacity_unroll=1):
+                      opacity_unroll=1, mask=None):
     prepared = prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
                                 radius, mass, star_radius, reference)
     starts = jnp.arange(tables.rayleigh.shape[-1] // tile_size) * tile_size
 
     @jax.checkpoint
     def compute(start):
-        return transit_tile(tables, axes, prepared, start, tile_size, encoding, opacity_unroll)
+        return transit_tile(tables, axes, prepared, start, tile_size, encoding, opacity_unroll, mask)
 
     tiled = lax.map(compute, starts)
     return tiled.reshape(-1)[:wavelength.size]

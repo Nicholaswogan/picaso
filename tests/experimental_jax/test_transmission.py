@@ -1,3 +1,4 @@
+import h5py
 import numpy as np
 import pytest
 
@@ -90,6 +91,53 @@ def test_explicit_weights_allow_custom_species(opacity_file):
     np.testing.assert_array_equal(model._species_mu, [23.5])
     with pytest.raises(ValueError, match="finite positive molecular weight"):
         Radtran(filename, ["Xx"], molecular_weights=[np.nan])
+
+
+@pytest.mark.parametrize("mode", ["resident", "streamed"])
+@pytest.mark.parametrize("kind, dataset", [("line", "molecular/CO2"),
+                                          ("continuum", "continuum/N2-N2")])
+def test_exclude_mol_matches_removing_opacity(opacity_file, atmosphere, mode, kind, dataset):
+    filename = opacity_file("log10_uint16")
+    with h5py.File(filename, "r+") as file:
+        # CO2 is only the secondary partner of the CIA term.
+        file["continuum/N2-N2"].attrs["secondary_species"] = "CO2"
+    args = filename, ["N2", "CO2"]
+    options = dict(tile_size=3, opacity_mode=mode)
+    model = Radtran(*args, **options)
+    profile = Atmosphere(*atmosphere)
+    planet, star = Planet(1., 1.), Star(1.)
+    _, unmasked = model.spectrum(profile, planet, star=star)
+    _, masked = model.spectrum(profile, planet, star=star, exclude_mol={"CO2": [kind]})
+    with h5py.File(filename, "r+") as file:
+        del file[dataset]
+    reference = Radtran(*args, **options)
+    _, expected = reference.spectrum(profile, planet, star=star)
+    assert np.any(unmasked > masked)
+    np.testing.assert_allclose(masked, expected, rtol=2e-13)
+
+
+def test_exclude_rayleigh_and_all_opacity_with_jit(opacity_file, atmosphere):
+    args = opacity_file(), ["N2", "CO2"]
+    model = Radtran(*args)
+    without_rayleigh = Radtran(*args, include_rayleigh=False)
+    profile = Atmosphere(*atmosphere)
+    planet, star = Planet(1., 1.), Star(1.)
+
+    @jax.jit
+    def depth(profile):
+        return model.spectrum(profile, planet, star=star,
+                              exclude_mol={"N2": "rayleigh", "CO2": "rayleigh"})[1]
+
+    np.testing.assert_allclose(depth(profile), without_rayleigh.spectrum(profile, planet, star=star)[1],
+                               rtol=2e-13)
+    _, single = model.spectrum(profile, planet, star=star, exclude_mol="CO2")
+    _, by_type = model.spectrum(profile, planet, star=star, exclude_mol={"CO2": "all"})
+    np.testing.assert_array_equal(single, by_type)
+    for exclusion in (["N2", "CO2"], {"N2": "all", "CO2": "all"}):
+        _, clear = model.spectrum(profile, planet, star=star, exclude_mol=exclusion)
+        np.testing.assert_allclose(clear, (6.3781e8 / 6.957e10)**2, rtol=1e-14)
+    with pytest.raises(ValueError, match="opacity types"):
+        model.spectrum(profile, planet, star=star, exclude_mol={"CO2": "invalid"})
 
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])

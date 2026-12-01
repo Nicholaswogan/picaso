@@ -9,7 +9,7 @@ from jax.typing import ArrayLike
 import numpy as np
 
 from .molecular_weights import get_weights
-from .opacities import ResampledOpacitySource, select_opacity_rows
+from .opacities import ResampledOpacitySource, opacity_mask, select_opacity_rows
 from .rayleigh import cross_sections
 from .transmission import OpacityTile, _R_EARTH_CGS, prepare_spectrum, resident_spectrum, transit_tile
 
@@ -219,7 +219,7 @@ class Radtran:
         """Species names in mixing-ratio row order."""
         return self._species
 
-    def spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star):
+    def spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star, exclude_mol=None):
         """Compute a clear-sky transmission spectrum for one atmosphere.
 
         Parameters
@@ -230,6 +230,15 @@ class Radtran:
             Planetary radius at the reference pressure and planetary mass.
         star : Star
             Stellar radius.
+        exclude_mol : str, list, tuple, set, dict, or None, optional
+            Species whose opacity contributions to omit. A name or
+            collection of names omits all contributions from those species.
+            A dict maps species names to one or more of "line",
+            "continuum", "rayleigh", or "all". Use exact names from
+            `species`. Names absent from the model have no effect.
+            A continuum pair is omitted if either partner is excluded
+            from continuum. Mixing ratios and hydrostatics still use the
+            full atmosphere. The default is None.
 
         Returns
         -------
@@ -245,7 +254,8 @@ class Radtran:
             with traced inputs.
         ValueError
             If the pressure, temperature, or mixing-ratio shapes are invalid
-            or the reference pressure, radii, or mass are nonscalar.
+            or the reference pressure, radii, or mass are nonscalar. Also
+            raised for invalid exclusion types.
 
         Notes
         -----
@@ -255,7 +265,8 @@ class Radtran:
         selects a discrete grid level, so its derivative is zero within
         a grid cell. Profiles without a finite hydrostatic solution return
         NaN transit depths. Streamed mode uses host file I/O and requires
-        an eager call.
+        an eager call. When using JAX transformations, capture exclusions
+        in the function being transformed.
         """
         if (not isinstance(atmosphere, Atmosphere)
                 or not isinstance(planet, Planet)
@@ -275,15 +286,18 @@ class Radtran:
             raise ValueError("radii, mass, and reference pressure must be scalars")
         inputs = (pressure, temperature, mixing, radius * _R_EARTH_CGS,
                   mass * _M_EARTH_CGS, star_radius * _R_SUN_CGS, reference)
+        mask = opacity_mask(self.species, exclude_mol)
+        if mask is not None:
+            mask = jax.device_put(mask, self._device)
         if self._source is None:
             depth = resident_spectrum(self._tables, self._axes, self._species_mu,
                                       self.wavelength, *inputs, self._tile_size, self._encoding,
-                                      self._opacity_unroll)
+                                      self._opacity_unroll, mask)
         else:
-            depth = self._streamed_spectrum(inputs)
+            depth = self._streamed_spectrum(inputs, mask)
         return self.wavelength, depth
 
-    def _streamed_spectrum(self, inputs):
+    def _streamed_spectrum(self, inputs, mask):
         if any(isinstance(value, jax.core.Tracer) for value in inputs):
             raise TypeError("streamed spectra use host HDF5 I/O and require an eager call")
         atmosphere, geometry, interpolation = prepare_spectrum(self._axes, self._species_mu, *inputs)
@@ -297,7 +311,8 @@ class Radtran:
                 wavelength = self._source.wavelength[start:start + count]
                 tables = OpacityTile(*jax.device_put(tile, self._device),
                                      self._rayleigh_tile(wavelength, self._tile_size))
-                result = transit_tile(tables, self._axes, prepared, 0, self._tile_size, self._encoding)
+                result = transit_tile(tables, self._axes, prepared, 0, self._tile_size, self._encoding,
+                                      mask=mask)
                 # Synchronize before the next read overwrites the host tile.
                 depth[start:start + count] = np.asarray(result)[:count]
         return jax.device_put(depth, self._device)

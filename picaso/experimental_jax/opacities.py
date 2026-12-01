@@ -7,6 +7,7 @@ import h5py
 import numpy as np
 
 _CIA_CONVERSION = 1.385277e-39
+_OPACITY_TYPES = ("line", "continuum", "rayleigh")
 
 
 class OpacityAxes(NamedTuple):
@@ -21,6 +22,45 @@ class OpacityAxes(NamedTuple):
 class OpacityTables(NamedTuple):
     molecular: np.ndarray
     continuum: np.ndarray
+
+
+class OpacityMask(NamedTuple):
+    line: np.ndarray
+    continuum: np.ndarray
+    rayleigh: np.ndarray
+
+
+def opacity_mask(species, exclude_mol):
+    if exclude_mol is None:
+        return None
+    if isinstance(exclude_mol, str):
+        exclude_mol = {exclude_mol: "all"}
+    elif isinstance(exclude_mol, (list, tuple, set)):
+        if not all(isinstance(name, str) for name in exclude_mol):
+            raise ValueError("exclude_mol species names must be strings")
+        exclude_mol = dict.fromkeys(exclude_mol, "all")
+    elif not isinstance(exclude_mol, dict):
+        raise ValueError("exclude_mol must be a species name, a collection of names, or a dict")
+
+    excluded = {kind: set() for kind in _OPACITY_TYPES}
+    for name, kinds in exclude_mol.items():
+        if not isinstance(name, str):
+            raise ValueError("exclude_mol species names must be strings")
+        if isinstance(kinds, str):
+            kinds = (kinds,)
+        if not isinstance(kinds, (list, tuple, set)) or not kinds:
+            raise ValueError("exclude_mol dict values must specify one or more opacity types")
+        for kind in kinds:
+            if not isinstance(kind, str) or (kind not in excluded and kind != "all"):
+                raise ValueError("exclude_mol opacity types must be 'line', 'continuum', 'rayleigh', or 'all'")
+            if kind == "all":
+                for names in excluded.values():
+                    names.add(name)
+            else:
+                excluded[kind].add(name)
+
+    return OpacityMask(*(np.array([name not in excluded[kind] for name in species])
+                         for kind in _OPACITY_TYPES))
 
 
 def _compact_rows(rows, *weights):
