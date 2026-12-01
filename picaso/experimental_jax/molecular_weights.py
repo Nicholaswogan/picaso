@@ -18,11 +18,26 @@ def separate_string_number(string):
 
 
 def get_weights(molecule):
-    """Return molecular weights for one species or a list of species.
+    """Look up molecular weights using the PICASO isotope tables.
 
-    This matches the legacy `atmsetup.py:get_weights` behavior, including
-    isotope parsing and defaulting to the most abundant isotope when a species
-    is not explicitly isotopically labeled.
+    Parameters
+    ----------
+    molecule : str or iterable of str
+        One case-sensitive species name or an iterable of names. For
+        example, use "CO2" for an unlabeled formula or "13C_16O2" to
+        specify isotopes.
+
+    Returns
+    -------
+    weights : numpy.ndarray, shape (n_species,)
+        Float64 molecular weights in atomic mass units, in input order.
+        A single species name returns a one-element array.
+
+    Notes
+    -----
+    For isotope labels, separate element groups with underscores and
+    put the mass number before the element symbol. Each unlabeled
+    element uses its most abundant isotope.
     """
     separator = '_'
     if isinstance(molecule, str):

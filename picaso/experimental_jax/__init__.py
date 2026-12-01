@@ -21,10 +21,22 @@ _GPU_OPACITY_UNROLL = 9
 
 
 class Atmosphere(NamedTuple):
-    """Level pressures in bar, temperatures in kelvin, and volume mixing ratios.
+    """Vertical atmospheric profile for a transmission calculation.
 
-    Mixing ratios have shape (species, level) in the solver's species order.
-    Reference pressure in bar sets the level where the planetary radius applies.
+    Parameters
+    ----------
+    pressures : array_like, shape (n_levels,)
+        Positive, strictly increasing level pressures in bar. Provide at
+        least two levels.
+    temperatures : array_like, shape (n_levels,)
+        Positive level temperatures in kelvin.
+    mixing_ratios : array_like, shape (n_species, n_levels)
+        Nonnegative volume mixing ratios in `Radtran.species` order.
+        The sum at each level must be positive.
+    reference_pressure : float, optional
+        Pressure in bar at which the planetary radius is specified. The
+        default is 1.0. Supply a pressure within the grid. The solver uses
+        the first level whose pressure is greater than or equal to this value.
     """
 
     pressures: ArrayLike
@@ -34,31 +46,80 @@ class Atmosphere(NamedTuple):
 
 
 class Planet(NamedTuple):
-    """Planetary radius and mass in Earth units."""
+    """Planetary properties for a transmission calculation.
+
+    Parameters
+    ----------
+    radius : float
+        Positive reference radius in Earth radii.
+    mass : float
+        Positive planetary mass in Earth masses.
+    """
 
     radius: ArrayLike
     mass: ArrayLike
 
 
 class Star(NamedTuple):
-    """Stellar radius in solar units."""
+    """Stellar properties for a transmission calculation.
+
+    Parameters
+    ----------
+    radius : float
+        Positive stellar radius in solar radii.
+    """
 
     radius: ArrayLike
 
 
 class Radtran:
-    """Transit solver using resampled HDF5 opacities.
+    """Clear-sky transmission solver using resampled HDF5 opacities.
 
-    Enable JAX float64 (for example with JAX_ENABLE_X64=1) for the default
-    precision. Experimental float32 is available with resident tables.
-    The species list and molecular weights in atomic mass units are fixed
-    at setup. If weights are omitted, unlabeled elements use their most
-    abundant isotope. Pass explicit weights in species order to override
-    the lookup. The opacity mode controls whether tables are preloaded or read
-    a wavelength tile at a time. Select ``device="gpu"`` to load resident
-    tables and compute spectra on the first GPU. The default is ``"cpu"``.
-    The default ``tile_size="recommended"`` selects a width for the opacity
-    mode and device at setup. GPU uses the full selected wavelength grid.
+    Parameters
+    ----------
+    opacity_filename : str or path_like
+        Path to a resampled molecular and continuum opacity file.
+    species : iterable of str
+        Nonempty collection of unique species names in the order of the
+        atmospheric mixing-ratio rows.
+    molecular_weights : array_like of float or None, optional
+        One finite, positive weight in atomic mass units per species, in
+        the same order as `species`. The default is None, which looks up
+        the weights using `get_weights` at setup. Unlabeled elements use
+        their most abundant isotope.
+    wavelength_range : tuple of float or None, optional
+        Inclusive lower and upper wavelength bounds in microns. The default
+        is None, which selects the full wavelength grid.
+    tile_size : int or {"recommended"}, optional
+        Positive wavelength count per tile. The default, "recommended",
+        uses the full selected grid on GPU and 4096 wavelengths on
+        resident CPU. Streamed mode uses the common HDF5 wavelength chunk
+        width when all selected opacity datasets share one and 4096
+        otherwise. The resolved width is capped at the selected grid size.
+    include_rayleigh : bool, optional
+        Include Rayleigh scattering. The default is True.
+    opacity_mode : {"resident", "streamed"}, optional
+        "resident" loads the tables at setup. "streamed" reads one
+        wavelength tile at a time from disk and requires CPU float64.
+        The default is "resident".
+    precision : {"float64", "float32"}, optional
+        Floating-point precision. The default is "float64", which requires
+        enabling JAX 64-bit mode, for example with ``JAX_ENABLE_X64=1``.
+        The "float32" option requires resident opacities.
+    device : {"cpu", "gpu"}, optional
+        Use the first JAX device on the selected backend. The default is
+        "cpu". GPU execution requires resident opacities.
+
+    Attributes
+    ----------
+    wavelength : jax.Array, shape (n_wavelengths,)
+        Selected wavelength grid in microns.
+    species : tuple of str
+        Species names in mixing-ratio row order.
+    tile_size : int
+        Resolved maximum number of wavelengths per tile.
+    device : jax.Device
+        JAX device used for the calculation and its outputs.
     """
 
     def __init__(self, opacity_filename, species, molecular_weights=None, *,
@@ -159,18 +220,42 @@ class Radtran:
         return self._species
 
     def spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star):
-        """Return (wavelength in microns, transit depth) as JAX arrays.
+        """Compute a clear-sky transmission spectrum for one atmosphere.
 
-        Supply positive, strictly increasing level pressures, positive level
-        temperatures, and nonnegative mixing ratios (species by level) with
-        positive totals per level. Radii and mass must be positive.
-        The reference pressure lies within the grid and is rounded up to a
-        grid level. Its discrete anchor has zero derivative within a cell.
-        Profiles that extend beyond a finite hydrostatic solution return NaN
-        transit depths.
-        Resident spectra support JAX transformations such as jit, grad, and
-        vmap. Both outputs stay on the selected device. Streamed spectra run
-        a host I/O loop and are called eagerly.
+        Parameters
+        ----------
+        atmosphere : Atmosphere
+            Vertical profile with mixing ratios in this solver's species order.
+        planet : Planet
+            Planetary radius at the reference pressure and planetary mass.
+        star : Star
+            Stellar radius.
+
+        Returns
+        -------
+        wavelength : jax.Array, shape (n_wavelengths,)
+            Selected wavelength grid in microns.
+        transit_depth : jax.Array, shape (n_wavelengths,)
+            Dimensionless fraction of stellar light blocked at each wavelength.
+
+        Raises
+        ------
+        TypeError
+            If the inputs are of the wrong types or streamed mode is called
+            with traced inputs.
+        ValueError
+            If the pressure, temperature, or mixing-ratio shapes are invalid
+            or the reference pressure, radii, or mass are nonscalar.
+
+        Notes
+        -----
+        Both output arrays stay on the selected JAX device. Resident mode
+        supports ``jax.jit`` and ``jax.vmap``. Use ``jax.grad`` on a
+        scalar objective derived from the spectrum. The reference pressure
+        selects a discrete grid level, so its derivative is zero within
+        a grid cell. Profiles without a finite hydrostatic solution return
+        NaN transit depths. Streamed mode uses host file I/O and requires
+        an eager call.
         """
         if (not isinstance(atmosphere, Atmosphere)
                 or not isinstance(planet, Planet)
