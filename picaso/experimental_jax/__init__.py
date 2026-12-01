@@ -8,6 +8,7 @@ import jax.numpy as jnp
 from jax.typing import ArrayLike
 import numpy as np
 
+from .molecular_weights import get_weights
 from .opacities import ResampledOpacitySource, select_opacity_rows
 from .rayleigh import cross_sections
 from .transmission import OpacityTile, _R_EARTH_CGS, prepare_spectrum, resident_spectrum, transit_tile
@@ -51,14 +52,16 @@ class Radtran:
     Enable JAX float64 (for example with JAX_ENABLE_X64=1) for the default
     precision. Experimental float32 is available with resident tables.
     The species list and molecular weights in atomic mass units are fixed
-    at setup. The opacity mode controls whether tables are preloaded or read
+    at setup. If weights are omitted, unlabeled elements use their most
+    abundant isotope. Pass explicit weights in species order to override
+    the lookup. The opacity mode controls whether tables are preloaded or read
     a wavelength tile at a time. Select ``device="gpu"`` to load resident
     tables and compute spectra on the first GPU. The default is ``"cpu"``.
     The default ``tile_size="recommended"`` selects a width for the opacity
     mode and device at setup. GPU uses the full selected wavelength grid.
     """
 
-    def __init__(self, opacity_filename, species, molecular_weights, *,
+    def __init__(self, opacity_filename, species, molecular_weights=None, *,
                  wavelength_range=None, tile_size="recommended", include_rayleigh=True,
                  opacity_mode="resident", precision="float64", device="cpu"):
         if precision not in ("float32", "float64"):
@@ -82,10 +85,19 @@ class Radtran:
         if device == "gpu" and opacity_mode == "streamed":
             raise ValueError("GPU execution requires resident opacities")
         species = tuple(species)
+        if not species or len(set(species)) != len(species):
+            raise ValueError("provide a nonempty list of unique species")
+        if molecular_weights is None:
+            try:
+                molecular_weights = get_weights(species)
+            except (IndexError, KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"could not infer molecular weights for {species!r}. Pass molecular_weights explicitly."
+                ) from exc
         weights = np.asarray(molecular_weights, dtype=np.float64)
-        if (not species or len(set(species)) != len(species) or weights.shape != (len(species),)
-                or not np.all(np.isfinite(weights)) or np.any(weights <= 0)):
-            raise ValueError("provide unique species with one finite positive molecular weight each")
+        if (weights.shape != (len(species),) or not np.all(np.isfinite(weights))
+                or np.any(weights <= 0)):
+            raise ValueError("provide one finite positive molecular weight per species")
         self._species = species
         self._device = jax.devices(device)[0]
         self._opacity_unroll = _GPU_OPACITY_UNROLL if device == "gpu" else 1

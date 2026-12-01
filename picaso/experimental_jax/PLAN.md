@@ -186,7 +186,7 @@ Install the optional dependency with `python -m pip install -e '.[jax]'` and set
 ```python
 from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star
 
-rt = Radtran("opacities.h5", ["N2", "CO2"], [28.0, 44.0])
+rt = Radtran("opacities.h5", ["N2", "CO2"])
 atmosphere = Atmosphere(
     pressures=[0.01, 0.1, 1.0],
     temperatures=[230.0, 250.0, 275.0],
@@ -202,6 +202,9 @@ Atmospheric pressures are in bar and temperatures in kelvin. Planetary
 radius and mass are in Earth units, and stellar radius is in solar units.
 The mixing-ratio rows follow `rt.species`. Supply arrays for the fields you
 want to batch or differentiate with JAX.
+By default, PICASO looks up molecular weights from the species names using
+the most abundant isotope for each unlabeled element. Supply
+`molecular_weights` in species order to override the lookup.
 
 This first implementation covers clear-sky transit with resampled molecular
 opacity, continua, and Rayleigh scattering. Both resident tables and streamed
@@ -263,7 +266,7 @@ if only the temperature profiles vary and `temperatures` has shape
 ```python
 import jax
 
-rt = Radtran("opacities.h5", ["N2", "CO2"], [28.0, 44.0], device="gpu")
+rt = Radtran("opacities.h5", ["N2", "CO2"], device="gpu")
 
 def depth_at_temperature(temperature):
     profile = atmosphere._replace(temperatures=temperature)

@@ -4,6 +4,7 @@ import pytest
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 
+from picaso.elements import ELEMENTS
 from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star, opacities
 
 
@@ -64,6 +65,31 @@ def test_spectrum_requires_mixing_ratio_rows_in_solver_species_order(opacity_fil
     assert model.species == ("N2", "CO2")
     with pytest.raises(ValueError, match="mixing_ratios"):
         model.spectrum(Atmosphere(pressure, temperature, mixing[:1]), Planet(1., 1.), star=Star(1.))
+
+
+@pytest.mark.parametrize("weight_args", [(), (None,)])
+def test_radtran_infers_isotope_weights_in_species_order(opacity_file, atmosphere, weight_args):
+    filename = opacity_file()
+    species = ["13C_16O2", "N2"]
+    expected_weights = [
+        ELEMENTS["C"].isotopes[13].mass + 2 * ELEMENTS["O"].isotopes[16].mass,
+        2 * ELEMENTS["N"].isotopes[14].mass,
+    ]
+    inferred = Radtran(filename, iter(species), *weight_args)
+    explicit = Radtran(filename, species, expected_weights)
+    assert inferred.species == tuple(species)
+    np.testing.assert_array_equal(inferred._species_mu, expected_weights)
+    np.testing.assert_array_equal(_spectrum(inferred, *atmosphere), _spectrum(explicit, *atmosphere))
+
+
+def test_explicit_weights_allow_custom_species(opacity_file):
+    filename = opacity_file(empty=True)
+    with pytest.raises(ValueError, match="Pass molecular_weights explicitly"):
+        Radtran(filename, ["Xx"])
+    model = Radtran(filename, ["Xx"], molecular_weights=[23.5])
+    np.testing.assert_array_equal(model._species_mu, [23.5])
+    with pytest.raises(ValueError, match="finite positive molecular weight"):
+        Radtran(filename, ["Xx"], molecular_weights=[np.nan])
 
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
