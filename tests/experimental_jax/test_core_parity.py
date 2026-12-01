@@ -17,10 +17,12 @@ def test_transit_kernel_matches_core_at_matched_geometry_and_opacity():
     star = 7e10
     kb, amu = 1.380649e-16, 1.66053906660e-24
     density = pressure / (kb * temperature)
-    vertical_tau = np.array([[0., 0., 0.], [0.2, 0.5, 2.], [0.3, 0.1, 0.01]])
+    # Vertical optical depth shaped (layer, wavelength), as both solvers expect.
+    # Use more wavelengths than layers so an axis swap cannot pass.
+    vertical_tau = np.array([[0., 0., 0.], [0.2, 0.5, 2.], [0.3, 0.1, 0.01], [1., 0.05, 0.3]]).T
     expected = fluxes.get_transit_1d(
-        z, dz, z.size, vertical_tau.shape[0], star, mu, kb, amu,
-        pressure, temperature, column, vertical_tau.T,
+        z, dz, z.size, vertical_tau.shape[1], star, mu, kb, amu,
+        pressure, temperature, column, vertical_tau,
     )
     atmosphere = PreparedAtmosphere(z, dz, -np.diff(z), pressure, temperature,
                                     density, mu, column, density[None], (column / (mu * amu))[None])

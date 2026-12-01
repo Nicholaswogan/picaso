@@ -65,6 +65,30 @@ def test_float32_cia_combines_exponents_before_exp(opacity_file):
     np.testing.assert_allclose(fp32, fp64, atol=1e-9, rtol=0)
 
 
+def test_float32_cia_preserves_trace_species_contribution(opacity_file):
+    filename = opacity_file()
+    with h5py.File(filename, "r+") as file:
+        del file["molecular/CO2"]
+        del file["continuum/N2-xs"]
+        cia = file["continuum/N2-N2"]
+        cia.attrs.update(primary_species="H2", secondary_species="O2")
+        cia[:] = 32.0
+
+    pressure = np.geomspace(0.9, 1.0, 6)
+    mixing = np.broadcast_to(np.array([1., 1e-20, 1e-20])[:, None], (3, pressure.size))
+    profile = Atmosphere(pressure, np.full_like(pressure, 300.), mixing)
+    args = filename, ["N2", "H2", "O2"]
+    models = [Radtran(*args, include_rayleigh=False, precision=precision)
+              for precision in ("float32", "float64")]
+    fp32, fp64 = [model.spectrum(profile, Planet(1., 1.), star=Star(1.))[1] for model in models]
+
+    # The trace abundances underflow if multiplied first in float32.
+    # The synthetic cross section makes their combined CIA term measurable.
+    surface = (6.3781e8 / 6.957e10)**2
+    assert np.all(fp64 - surface > 1e-9)
+    np.testing.assert_allclose(fp32, fp64, atol=1e-10, rtol=0)
+
+
 def test_float32_preserves_sub_ulp_layer_thickness():
     pressures = 1.0 + np.arange(6) * 2**-17
     temperature = np.full_like(pressures, 200.)

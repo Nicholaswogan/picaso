@@ -130,9 +130,9 @@ def prepare_geometry(atmosphere, star_radius):
 
 
 def solve_tile(vertical_tau, geometry):
-    """Return transit depths for one tile, with vertical tau shaped (wavelength, layer)."""
+    """Return transit depths for one tile, with vertical tau shaped (layer, wavelength)."""
     chord, annuli, surface_depth = geometry
-    return surface_depth + (-jnp.expm1(-(vertical_tau @ chord.T))) @ annuli
+    return surface_depth + annuli @ (-jnp.expm1(-(chord @ vertical_tau)))
 
 
 def _bracket(grid, values):
@@ -169,7 +169,11 @@ def _log_interpolated(values, encoding, index):
 
 def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding, opacity_unroll=1,
                  mask=None):
-    """Interpolate an opacity tile and form vertical depth."""
+    """Interpolate an opacity tile and form vertical depth shaped (layer, wavelength).
+
+    Keeping wavelength as the minor axis makes table reads, ``exp``, and the
+    accumulation into tau contiguous along wavelength.
+    """
     molecular_interp, continuum_interp = interpolation
     molecular_encoding, continuum_encoding = (None, None) if encoding is None else encoding
     factors = atmosphere.opacity_factors
@@ -177,7 +181,7 @@ def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding
     rayleigh_columns = atmosphere.species_column
     if mask is not None:
         rayleigh_columns = jnp.where(mask.rayleigh[:, None], rayleigh_columns, 0.0)
-    tau = rayleigh.T @ rayleigh_columns
+    tau = rayleigh_columns.T @ rayleigh
 
     def add_molecular(i, tau):
         rows, wp, wt = molecular_interp
@@ -193,8 +197,8 @@ def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding
             log_sigma = jnp.where(mask.line[species], log_sigma, -jnp.inf)
         if factors is not None:
             # Combine exponents before exp, preserving the linear abundance factor.
-            return tau + jnp.exp(log_sigma.T + factors.log_column) * factors.mixing[species]
-        return tau + jnp.exp(log_sigma.T) * atmosphere.species_column[species]
+            return tau + jnp.exp(log_sigma + factors.log_column[:, None]) * factors.mixing[species][:, None]
+        return tau + jnp.exp(log_sigma) * atmosphere.species_column[species][:, None]
 
     def add_continuum(i, tau):
         (left, right), weight = continuum_interp
@@ -209,11 +213,13 @@ def opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding
             log_sigma = jnp.where(active, log_sigma, -jnp.inf)
         if factors is not None:
             log_path = factors.log_density_path + jnp.where(secondary >= 0, factors.log_density, 0.0)
+            primary = factors.mixing[primary_species]
             partner = jnp.where(secondary >= 0, factors.mixing[secondary], 1.0)
-            return tau + jnp.exp(log_sigma.T + log_path) * factors.mixing[primary_species] * partner
+            # Apply each abundance to the scaled opacity to avoid underflow.
+            return tau + jnp.exp(log_sigma + log_path[:, None]) * primary[:, None] * partner[:, None]
         primary = atmosphere.species_density[primary_species]
         partner = jnp.where(secondary >= 0, atmosphere.species_density[secondary], 1.0)
-        return tau + jnp.exp(log_sigma.T) * (primary * partner * atmosphere.layer_dz)
+        return tau + jnp.exp(log_sigma) * (primary * partner * atmosphere.layer_dz)[:, None]
 
     # Groups give XLA a chance to fuse several additions into one write of tau.
     molecular_count = tables.molecular.shape[0]
