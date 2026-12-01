@@ -137,17 +137,17 @@ def _read_packed_tables(file, tables, out, rows, start, count):
 
     first = file[tables[0].name]
     source = first.id.get_space()
-    source.select_none()
-    # HDF5 visits this union of hyperslabs in row order, matching the packed indices.
-    for index in zip(*np.unravel_index(rows, first.shape[:-1])):
-        source.select_hyperslab(
-            (*index, start), (1,) * first.ndim, block=(1,) * len(index) + (count,),
-            op=h5py.h5s.SELECT_OR,
-        )
-    destination = h5py.h5s.create_simple(out.shape[1:])
-    destination.select_hyperslab((0, 0), (1, 1), block=(rows.size, count))
+    indices = tuple(zip(*np.unravel_index(rows, first.shape[:-1])))
+    destination = h5py.h5s.create_simple((out.shape[-1],))
+    destination.select_hyperslab((0,), (count,))
+    block = (1,) * (first.ndim - 1) + (count,)
+    # Read each contiguous wavelength interval directly into its packed row.
+    # A union of disjoint rows can be much slower on chunked datasets.
     for table, values in zip(tables, out):
-        file[table.name].id.read(destination, source, values)
+        dataset = file[table.name]
+        for index, row in zip(indices, values):
+            source.select_hyperslab((*index, start), block)
+            dataset.id.read(destination, source, row)
         _finish_table_read(table, values[:rows.size], count)
 
 
