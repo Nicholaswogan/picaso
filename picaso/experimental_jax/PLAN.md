@@ -11,12 +11,13 @@ Use the merged experimental Numba solver on `big_memory_fix` as the design
 reference for the opacity formats, atmosphere preparation, numerical solvers,
 and memory behavior. The JAX implementation is intended to replace that
 experimental path once it reaches parity and meets the performance goals.
+The long-term plan is to remove `picaso/experimental/` after the transition.
 During development both implementations can be run side by side.
 The first phase covers 1D spectra, including reflected light, Raman scattering,
 and correlated-k. Longer term, extend the same numerical kernels to
 three-dimensional atmospheres and to a batchable JAX rewrite of PICASO's
 climate models. Integration with the main PICASO interface is outside the
-first phase. Core PICASO remains a numerical reference for tests. Keep JAX
+first phase. Core PICASO is the long-term numerical reference. Keep JAX
 an optional dependency for existing PICASO users and keep standalone
 spectra independent of the main PICASO reference-data directory.
 
@@ -73,6 +74,10 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
   time and peak memory for changes that affect shapes or intermediates,
   including gradients. Quantify any regression and agree on the tradeoff
   before accepting it.
+- Choose portable defaults. Treat performance optima measured on one
+  machine or workload as local tuning guidance. Keep settings such as
+  wavelength tile size configurable, and use evidence across hardware,
+  precisions, and workloads before changing a general default.
 
 ### Spectrum interface
 
@@ -191,10 +196,12 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
 
 Keep JAX tests under `tests/experimental_jax/`.
 
-- `test_numba_parity.py` compares with `picaso.experimental` during the port
-  using the same inputs and opacity tables. `test_core_parity.py` compares with
-  core PICASO and records any grid, geometry, or output convention needed to
-  align the runs.
+- Use core PICASO as the primary reference for lasting solver parity tests.
+  Compare at matched optical inputs when testing a solver kernel, and record
+  any grid, geometry, or output conventions needed to align the runs.
+  Comparisons with `picaso.experimental` help validate the port using the
+  same opacity tables. Migrate those checks to core PICASO or analytic
+  fixtures before removing the experimental Numba implementation.
 - Solver tests cover analytic limits, finite-difference checks of gradients
   away from nonsmooth points, batch versus individual calls, resident versus
   streamed calls, and tiling. Keep tiny fixtures reproducible from a clean
