@@ -19,7 +19,7 @@ independent of the main PICASO reference-data directory.
 
 | Target | First-phase behavior | Success criterion |
 | --- | --- | --- |
-| CPU | Float64. Resampled opacities can be streamed from HDF5 with an optional bounded cache or preloaded into RAM. Correlated-k opacities are resident. Single-core operation is the normal mode and benchmark baseline. | Warmed single-core performance is comparable to experimental Numba on matched cases. With streaming, peak memory and allocation churn are comparable to the Numba path, and working memory beyond inputs and the returned spectrum is bounded by tile size and cache budget on a normal laptop. |
+| CPU | Float64 by default, with optional float32. Resampled opacities can be streamed from HDF5 with an optional bounded cache or preloaded into RAM. Correlated-k opacities are resident. Single-core operation is the normal mode and benchmark baseline. | Warmed single-core performance is comparable to experimental Numba on matched cases. With streaming, peak memory and allocation churn are comparable to the Numba path, and working memory beyond inputs and the returned spectrum is bounded by tile size and cache budget on a normal laptop. |
 | GPU | Resident opacities. Users can select float64 or float32. Parallel work spans wavelengths and batches of atmospheres or other model inputs. | Beat PLATON 7 on the same GPU in a matched transmission benchmark. Measure both single-spectrum latency and batched throughput, including the small batches a retrieval can request. |
 
 Wavelength parallelism on multiple CPU cores is desirable. Evaluate it after

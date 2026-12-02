@@ -100,12 +100,12 @@ class Radtran:
         Include Rayleigh scattering. The default is True.
     opacity_mode : {"resident", "streamed"}, optional
         "resident" loads the tables at setup. "streamed" reads one
-        wavelength tile at a time from disk and requires CPU float64.
+        wavelength tile at a time from disk and requires a CPU.
         The default is "resident".
     precision : {"float64", "float32"}, optional
         Floating-point precision. The default is "float64", which requires
         enabling JAX 64-bit mode, for example with ``JAX_ENABLE_X64=1``.
-        The "float32" option requires resident opacities.
+        Both precisions are supported in resident and streamed mode.
     device : {"cpu", "gpu"}, optional
         Use the first JAX device on the selected backend. The default is
         "cpu". GPU execution requires resident opacities.
@@ -136,8 +136,6 @@ class Radtran:
                  opacity_mode="resident", precision="float64", device="cpu", cpu_opacity_unroll=1):
         if precision not in ("float32", "float64"):
             raise ValueError("precision must be 'float32' or 'float64'")
-        if precision == "float32" and opacity_mode == "streamed":
-            raise ValueError("experimental float32 currently requires resident opacities")
         if precision == "float64" and not jax.config.x64_enabled:
             raise ValueError("Radtran requires JAX float64. Set JAX_ENABLE_X64=1 before setup.")
         self._dtype = np.dtype(precision)
@@ -327,12 +325,12 @@ class Radtran:
         rows, packed = select_opacity_rows(interpolation)
         prepared = atmosphere, geometry, jax.device_put(packed, self._device)
         tile = self._source.allocate_packed(self._tile_size, rows)
-        depth = np.empty(self.wavelength.shape, dtype=np.float64)
+        depth = np.empty(self.wavelength.shape, dtype=self._dtype)
         with self._source.open() as file:
             for start in range(0, self.wavelength.size, self._tile_size):
                 count = self._source.read_packed(file, start, tile, rows)
                 wavelength = self._source.wavelength[start:start + count]
-                tables = OpacityTile(*jax.device_put(tile, self._device),
+                tables = OpacityTile(*self._put_inputs(tile),
                                      self._rayleigh_tile(wavelength, self._tile_size))
                 result = transit_tile(tables, self._axes, prepared, 0, self._tile_size, self._encoding,
                                       opacity_unroll=self._opacity_unroll, mask=mask)

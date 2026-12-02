@@ -141,25 +141,28 @@ def test_exclude_rayleigh_and_all_opacity_with_jit(opacity_file, atmosphere):
 
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
-def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage):
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage, precision):
     filename = opacity_file(storage)
     args = (filename, ["N2", "CO2"], [28., 44.])
     # Five wavelengths, starting inside the file and ending in a partial tile.
-    kwargs = dict(tile_size=2, wavelength_range=(0.75, 1.75))
+    kwargs = dict(tile_size=2, wavelength_range=(0.75, 1.75), precision=precision)
     resident = Radtran(*args, **kwargs)
     streamed = Radtran(*args, **kwargs, opacity_mode="streamed")
     expected = _spectrum(resident, *atmosphere)
     actual = _spectrum(streamed, *atmosphere)
 
     np.testing.assert_array_equal(streamed.wavelength, resident.wavelength)
+    assert streamed.wavelength.dtype == actual.dtype == expected.dtype == np.dtype(precision)
     assert actual.shape == (5,)
-    np.testing.assert_allclose(actual, expected, rtol=2e-13)
+    rtol = 2e-7 if precision == "float32" else 2e-13
+    np.testing.assert_allclose(actual, expected, rtol=rtol)
 
     pressure, temperature, mixing = atmosphere
     updated = _spectrum(streamed, pressure, temperature + 10, mixing)
     expected_updated = _spectrum(resident, pressure, temperature + 10, mixing)
-    np.testing.assert_allclose(updated, expected_updated, rtol=2e-13)
-    np.testing.assert_allclose(actual, expected, rtol=2e-13)
+    np.testing.assert_allclose(updated, expected_updated, rtol=rtol)
+    np.testing.assert_allclose(actual, expected, rtol=rtol)
 
 
 @pytest.mark.parametrize("storage, dtype", [("log10_float32", np.float64), ("log10_uint16", np.uint16)])
