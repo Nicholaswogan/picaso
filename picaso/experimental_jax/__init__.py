@@ -75,7 +75,7 @@ class Star(NamedTuple):
 
 
 class Clouds(NamedTuple):
-    """Layer optical properties of a horizontally uniform cloud.
+    """Layer optical properties of a uniform or patchy cloud.
 
     Parameters
     ----------
@@ -93,6 +93,13 @@ class Clouds(NamedTuple):
     g0 : array_like or None, optional
         Scattering asymmetry in [-1, 1], with the same shape as `opd`.
         The default is None. Transmission does not use this property.
+    hole_fraction : float or None, optional
+        Fraction of the limb covered by the second column, in [0, 1].
+        The default is None, which uses a single uniform column.
+    hole_opacity_scale : float or None, optional
+        Fraction of `opd` retained in the second column, in [0, 1].
+        The default is None, which gives a clear second column. Supply a
+        scale only when `hole_fraction` is set.
     """
 
     wavelength: ArrayLike
@@ -100,6 +107,8 @@ class Clouds(NamedTuple):
     opd: ArrayLike
     w0: Optional[ArrayLike] = None
     g0: Optional[ArrayLike] = None
+    hole_fraction: Optional[ArrayLike] = None
+    hole_opacity_scale: Optional[ArrayLike] = None
 
 
 class Radtran:
@@ -285,6 +294,7 @@ class Radtran:
         clouds : Clouds or None, optional
             Layer cloud optical properties. Extinction is interpolated
             linearly in wavelength and held constant beyond each endpoint.
+            For patchy clouds, the two column depths are mixed by limb area.
             The default is None for a clear atmosphere.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Species whose opacity contributions to omit. A name or
@@ -373,6 +383,17 @@ class Radtran:
             if value is not None and np.shape(value) != shape:
                 raise ValueError(f"cloud {name} must have shape (layers, cloud wavelengths)")
 
+        patch = None
+        fraction, scale = clouds.hole_fraction, clouds.hole_opacity_scale
+        if fraction is not None:
+            patch = tuple(None if value is None else
+                          jax.device_put(jnp.asarray(value, dtype=self._dtype), self._device)
+                          for value in (fraction, scale))
+            if any(value.ndim != 0 for value in patch if value is not None):
+                raise ValueError("cloud hole_fraction and hole_opacity_scale must be scalars")
+        elif scale is not None:
+            raise ValueError("cloud hole_opacity_scale requires hole_fraction")
+
         if not any(isinstance(value, jax.core.Tracer) for value in (pressure, wavelength, opd)):
             grid = np.asarray(clouds.wavelength, dtype=self._dtype)
             if not (np.isfinite(grid).all() and (grid > 0).all() and (np.diff(grid) > 0).all()):
@@ -384,6 +405,7 @@ class Radtran:
                 raise ValueError("cloud pressure grid must match the atmospheric layer pressures")
             for name, value, low, high in (
                 ("opd", clouds.opd, 0, np.inf), ("w0", clouds.w0, 0, 1), ("g0", clouds.g0, -1, 1),
+                ("hole_fraction", fraction, 0, 1), ("hole_opacity_scale", scale, 0, 1),
             ):
                 if value is None or isinstance(value, jax.core.Tracer):
                     continue
@@ -391,7 +413,7 @@ class Radtran:
                 xp = jnp if isinstance(array, jax.Array) else np
                 if not xp.all(xp.isfinite(array) & (array >= low) & (array <= high)):
                     raise ValueError(f"cloud {name} must be finite and within [{low}, {high}]")
-        return wavelength, opd
+        return wavelength, opd, patch
 
     def _streamed_spectrum(self, inputs, mask, cloud):
         if any(isinstance(value, jax.core.Tracer) for value in jax.tree_util.tree_leaves((inputs, cloud))):
@@ -403,8 +425,8 @@ class Radtran:
         depth = np.empty(self.wavelength.shape, dtype=self._dtype)
         cloud_opacity = None
         if cloud is not None:
-            grid, opd = cloud
-            cloud_opacity = opd, cloud_brackets(grid, self.wavelength, self._tile_size)
+            grid, opd, patch = cloud
+            cloud_opacity = opd, cloud_brackets(grid, self.wavelength, self._tile_size), patch
         with self._source.open() as file:
             for start in range(0, self.wavelength.size, self._tile_size):
                 count = self._source.read_packed(file, start, tile, rows)

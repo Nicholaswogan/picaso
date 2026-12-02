@@ -255,15 +255,20 @@ def transit_tile(tables, axes, prepared, start, width, encoding=None, opacity_un
                  cloud=None, cloud_start=0):
     atmosphere, geometry, interpolation = prepared
     tau = opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding, opacity_unroll, mask)
-    if cloud is not None:
-        opd, brackets = cloud
-        if brackets is not None:
-            left, right, weight = (
-                lax.dynamic_slice_in_dim(array, cloud_start, width) for array in brackets
-            )
-            opd = (1.0 - weight) * opd[:, left] + weight * opd[:, right]
-        tau = tau + opd
-    return solve_tile(tau, geometry)
+    if cloud is None:
+        return solve_tile(tau, geometry)
+    opd, brackets, patch = cloud
+    if brackets is not None:
+        left, right, weight = (
+            lax.dynamic_slice_in_dim(array, cloud_start, width) for array in brackets
+        )
+        opd = (1.0 - weight) * opd[:, left] + weight * opd[:, right]
+    cloudy = solve_tile(tau + opd, geometry)
+    if patch is None:
+        return cloudy
+    fraction, scale = patch
+    hole = solve_tile(tau if scale is None else tau + scale * opd, geometry)
+    return (1.0 - fraction) * cloudy + fraction * hole
 
 
 @partial(jax.jit, static_argnames=("tile_size", "opacity_unroll"))
@@ -275,8 +280,8 @@ def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperatur
     starts = jnp.arange(tables.rayleigh.shape[-1] // tile_size) * tile_size
     cloud_opacity = None
     if cloud is not None:
-        grid, opd = cloud
-        cloud_opacity = opd, cloud_brackets(grid, wavelength, tile_size)
+        grid, opd, patch = cloud
+        cloud_opacity = opd, cloud_brackets(grid, wavelength, tile_size), patch
 
     @jax.checkpoint
     def compute(start):

@@ -39,7 +39,8 @@ def test_transit_matches_experimental(opacity_file, atmosphere, storage, referen
     np.testing.assert_allclose(depth, expected.rprs2, rtol=0, atol=2e-9)
 
 
-def test_cloudy_transit_matches_experimental(opacity_file, atmosphere):
+@pytest.mark.parametrize("fraction,scale", [(None, None), (0.4, 0.), (0.4, 0.35)])
+def test_cloudy_transit_matches_experimental(opacity_file, atmosphere, fraction, scale):
     filename = opacity_file("log10_uint16")
     pressure, temperature, mixing = atmosphere
     species = ["N2", "CO2"]
@@ -48,19 +49,21 @@ def test_cloudy_transit_matches_experimental(opacity_file, atmosphere):
     layers = np.sqrt(pressure[:-1] * pressure[1:])
     opd = np.linspace(0.001, 0.05, layers.size * wave.size).reshape(layers.size, wave.size)
     w0, g0 = np.full_like(opd, 0.8), np.full_like(opd, 0.6)
+    patch = {} if fraction is None else dict(do_holes=True, fhole=fraction, fthin_cld=scale)
     legacy = numba_rt.Radtran(filename)
     try:
         expected = legacy.spectrum(
             numba_rt.Atmosphere(species, pressure, temperature, mixing.copy(), species_mu=weights),
             numba_rt.Planet(1.1, 1.3), star=numba_rt.Star(0.95),
-            clouds=numba_rt.Clouds(wave, layers, opd.T.copy(), w0.T.copy(), g0.T.copy()),
+            clouds=numba_rt.Clouds(wave, layers, opd.T.copy(), w0.T.copy(), g0.T.copy(), **patch),
             calculation="transmission", nwavelengths_per_chunk=3,
         )
     finally:
         legacy.opacities.close()
 
     model = Radtran(filename, species, weights, tile_size=3)
+    clouds = Clouds(wave, layers, opd, w0, g0, hole_fraction=fraction, hole_opacity_scale=scale)
     wavelength, depth = model.spectrum(Atmosphere(*atmosphere), Planet(1.1, 1.3), star=Star(0.95),
-                                       clouds=Clouds(wave, layers, opd, w0, g0))
+                                       clouds=clouds)
     np.testing.assert_array_equal(wavelength, expected.wavelength_um)
     np.testing.assert_allclose(depth, expected.rprs2, rtol=0, atol=2e-9)
