@@ -12,10 +12,13 @@ reference for the opacity formats, atmosphere preparation, numerical solvers,
 and memory behavior. The JAX implementation is intended to replace that
 experimental path once it reaches parity and meets the performance goals.
 During development both implementations can be run side by side.
-Three-dimensional RT and integration with the main PICASO interface are outside
-this phase. Core PICASO remains a numerical reference for tests. Keep JAX an
-optional dependency for existing PICASO users and keep standalone spectra
-independent of the main PICASO reference-data directory.
+The first phase covers 1D spectra, including reflected light, Raman scattering,
+and correlated-k. Longer term, extend the same numerical kernels to
+three-dimensional atmospheres and to a batchable JAX rewrite of PICASO's
+climate models. Integration with the main PICASO interface is outside the
+first phase. Core PICASO remains a numerical reference for tests. Keep JAX
+an optional dependency for existing PICASO users and keep standalone
+spectra independent of the main PICASO reference-data directory.
 
 | Target | First-phase behavior | Success criterion |
 | --- | --- | --- |
@@ -39,6 +42,37 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
 `Co-authored-by: Codex <codex@openai.com>`.
 
 ## Design
+
+### Design principles
+
+- Share atmospheric preparation, table decoding and interpolation, and
+  opacity accumulation across solvers. Give each solver its own compiled
+  tile kernel so it assembles only the optical quantities it uses. Specialize
+  on the RT mode and structural options at trace time. Keep temperatures,
+  abundances, and other physical inputs as arrays so they can vary across
+  a batch and remain differentiable.
+- Keep the column calculation independent of disk integration. Pass viewing
+  and illumination geometry to the solver so a future 3D calculation can
+  batch distinct atmospheric columns and combine their intensities over the
+  disk. Keep the wavelength tile and column batch independent.
+- Keep the layer flux calculation reusable for climate. Climate needs
+  upward and downward fluxes at atmospheric levels and integration over
+  wavelength, likely with correlated-k quadrature. Assemble those outputs
+  in a climate-specific caller so spectra and climate runs can each compute
+  only the quantities they need. Keep each column solve compatible with
+  JAX compilation and batching for repeated climate iterations.
+- Keep spectral coupling explicit. Correlated-k adds opacity mixing and
+  quadrature within a spectral bin. Raman redistributes light between
+  wavelengths and can need data outside a tile. Handle those dependencies
+  where the respective modes need them so existing independent-wavelength
+  kernels retain their tile and memory behavior.
+- Preserve established performance when adding physics or sharing code.
+  Compare warmed single-spectrum latency and batched throughput before
+  and after changes to shared kernels. Use the existing CPU resident,
+  CPU streamed, and GPU resident baselines as applicable. Check compilation
+  time and peak memory for changes that affect shapes or intermediates,
+  including gradients. Quantify any regression and agree on the tradeoff
+  before accepting it.
 
 ### Spectrum interface
 
@@ -150,6 +184,8 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
    scattering, cloud handling, and geometry in parity tests. Establish
    solver-specific precision and gradient tolerances before considering the
    1D rewrite complete.
+7. **Add Raman scattering to reflected light.** Verify redistribution across
+   wavelength tiles against PICASO and measure the cost on matched spectra.
 
 ## Tests and benchmarks
 
