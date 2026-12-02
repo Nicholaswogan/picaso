@@ -24,7 +24,7 @@ def test_clouds_interpolate_on_partial_tiles(opacity_file, atmosphere, clouds, m
     planet, star = Planet(1.0, 1.0), Star(1.0)
 
     def depth(cloud=None):
-        return model.spectrum(profile, planet, star=star, clouds=cloud)[1]
+        return model.transmission_spectrum(profile, planet, star=star, clouds=cloud)[1]
 
     wavelength = np.asarray(model.wavelength)
     interpolated = np.stack([np.interp(wavelength, clouds.wavelength, row) for row in clouds.opd])
@@ -47,7 +47,7 @@ def test_clouds_batch_and_gradients(opacity_file, atmosphere, clouds):
     planet, star = Planet(1.0, 1.0), Star(1.0)
 
     def depth(temperature, cloud):
-        return model.spectrum(profile._replace(temperatures=temperature), planet,
+        return model.transmission_spectrum(profile._replace(temperatures=temperature), planet,
                               star=star, clouds=cloud)[1]
 
     temperatures = jnp.stack([profile.temperatures, profile.temperatures + 10])
@@ -78,7 +78,7 @@ def test_patchy_clouds_mix_column_depths(opacity_file, atmosphere, clouds, mode)
     profile = Atmosphere(*atmosphere)
 
     def depth(cloud=None):
-        return model.spectrum(profile, Planet(1.0, 1.0), star=Star(1.0), clouds=cloud)[1]
+        return model.transmission_spectrum(profile, Planet(1.0, 1.0), star=Star(1.0), clouds=cloud)[1]
 
     clear, cloudy = depth(), depth(clouds)
     thin = depth(clouds._replace(opd=0.2 * clouds.opd))
@@ -98,7 +98,7 @@ def test_patchy_cloud_parameters_batch_and_differentiate(opacity_file, atmospher
 
     def depth(fraction, scale):
         cloud = clouds._replace(hole_fraction=fraction, hole_opacity_scale=scale)
-        return model.spectrum(profile, Planet(1.0, 1.0), star=Star(1.0), clouds=cloud)[1]
+        return model.transmission_spectrum(profile, Planet(1.0, 1.0), star=Star(1.0), clouds=cloud)[1]
 
     fractions, scales = jnp.array([0.2, 0.7]), jnp.array([0.25, 0.55])
     actual = jax.jit(jax.vmap(depth))(fractions, scales)
@@ -137,4 +137,4 @@ def test_cloud_input_validation(opacity_file, atmosphere, clouds):
         (clouds._replace(hole_fraction=0.4, hole_opacity_scale=-0.1), "hole_opacity_scale must be finite"),
     ):
         with pytest.raises(ValueError, match=message):
-            model.spectrum(profile, planet, star=star, clouds=invalid)
+            model.transmission_spectrum(profile, planet, star=star, clouds=invalid)

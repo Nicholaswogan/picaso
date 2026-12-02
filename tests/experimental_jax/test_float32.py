@@ -17,7 +17,7 @@ def test_float32_resident_spectrum_and_gradients(opacity_file, atmosphere):
     planet, star = Planet(1.2, 1.6), Star(0.95)
 
     def spectrum(model, profile, planet, star):
-        return model.spectrum(profile, planet, star=star)[1]
+        return model.transmission_spectrum(profile, planet, star=star)[1]
 
     depth32 = jax.jit(lambda a, p, s: spectrum(model32, a, p, s))(profile, planet, star)
     depth64 = spectrum(model64, profile, planet, star)
@@ -56,7 +56,7 @@ def test_float32_cia_combines_exponents_before_exp(opacity_file):
     inputs = (profile, Planet(1., 1.))
     models = [Radtran(filename, ["N2"], [28.0], include_rayleigh=False, precision=precision)
               for precision in ("float32", "float64")]
-    fp32, fp64 = [model.spectrum(*inputs, star=Star(1.))[1] for model in models]
+    fp32, fp64 = [model.transmission_spectrum(*inputs, star=Star(1.))[1] for model in models]
 
     # The CIA coefficient in cm^5 underflows in float32, and the squared
     # number density overflows. The combined opacity still has a signal.
@@ -80,7 +80,7 @@ def test_float32_cia_preserves_trace_species_contribution(opacity_file):
     args = filename, ["N2", "H2", "O2"]
     models = [Radtran(*args, include_rayleigh=False, precision=precision)
               for precision in ("float32", "float64")]
-    fp32, fp64 = [model.spectrum(profile, Planet(1., 1.), star=Star(1.))[1] for model in models]
+    fp32, fp64 = [model.transmission_spectrum(profile, Planet(1., 1.), star=Star(1.))[1] for model in models]
 
     # The trace abundances underflow if multiplied first in float32.
     # The synthetic cross section makes their combined CIA term measurable.
@@ -130,7 +130,7 @@ def test_transit_with_no_finite_hydrostatic_solution(opacity_file):
     model = Radtran(opacity_file(empty=True), ["N2"], [28.], include_rayleigh=False)
     pressure = np.geomspace(1e-6, 1., 61)
     profile = Atmosphere(pressure, np.full_like(pressure, 1500.), np.ones((1, pressure.size)))
-    _, depth = model.spectrum(profile, Planet(4., 0.1), star=Star(1.))
+    _, depth = model.transmission_spectrum(profile, Planet(4., 0.1), star=Star(1.))
     assert np.isnan(depth).all()
 
 
@@ -146,11 +146,11 @@ def test_float32_optically_thick_transit_has_finite_gradient(opacity_file, atmos
     planet, star = Planet(1., 1.), Star(1.)
 
     def mean_depth(t):
-        depth = model32.spectrum(profile._replace(temperatures=t), planet, star=star)[1]
+        depth = model32.transmission_spectrum(profile._replace(temperatures=t), planet, star=star)[1]
         return depth.mean()
 
     value, gradient = jax.jit(jax.value_and_grad(mean_depth))(jnp.asarray(profile.temperatures, jnp.float32))
-    expected = model64.spectrum(profile, planet, star=star)[1].mean()
+    expected = model64.transmission_spectrum(profile, planet, star=star)[1].mean()
     assert value > (6.3781e8 / 6.957e10)**2
     assert np.isfinite(gradient).all()
     np.testing.assert_allclose(value, expected, atol=1e-9, rtol=0)

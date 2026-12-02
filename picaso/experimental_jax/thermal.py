@@ -7,15 +7,12 @@ import jax
 from jax import lax
 import jax.numpy as jnp
 
-from .atmosphere import prepare_atmosphere
+from .geometry import _DISK_NODES, _DISK_WEIGHTS
 from .opacity_kernels import (
-    accumulate_gas_tau, interpolate_tile, prepare_interpolation, rayleigh_tau, spectral_brackets,
+    accumulate_gas_tau, interpolate_tile, prepare_column_optics, prepare_scattering_grids, rayleigh_tau,
 )
+from .toon import toon_matrix, toon_rhs
 
-# PICASO's five-point disk quadrature. The nodes are projected positions
-# across the disk. Their corresponding viewing cosines are sqrt(1 - x**2).
-_DISK_NODES = (0.0985350858, 0.3045357266, 0.5620251898, 0.8019865821, 0.9601901429)
-_DISK_WEIGHTS = (0.0157479145, 0.0739088701, 0.1463869871, 0.1671746381, 0.0967815902)
 _PLANCK_SCALE = 2.0 * 6.62607004e-27 * 2.99792458e10**2 * 1e20
 _PLANCK_EXPONENT = 6.62607004e-27 * 2.99792458e10 / 1.38064852e-16 * 1e4
 _FLUX_UNIT = 1e6
@@ -23,31 +20,9 @@ _FLUX_UNIT = 1e6
 
 def _two_stream_coefficients(gamma, ep, em, source_up, source_down, top, bottom, reflectance):
     """Assemble and solve the Toon tridiagonal system along the layer axis."""
-    plus_up, minus_up = source_up
-    plus_down, minus_down = source_down
-    e1, e2 = ep + gamma * em, ep - gamma * em
-    e3, e4 = gamma * ep + em, gamma * ep - em
-    g = gamma[1:]
-    a1 = (e1[:-1] + e3[:-1]) * (g - 1.0)
-    b1 = (e2[:-1] + e4[:-1]) * (g - 1.0)
-    c1 = 2.0 * (1.0 - g**2)
-    a2 = 2.0 * (1.0 - gamma[:-1]**2)
-    b2 = (e1[:-1] - e3[:-1]) * (g + 1.0)
-    c2 = a1
-    plus_jump = plus_up[1:] - plus_down[:-1]
-    minus_jump = minus_down[:-1] - minus_up[1:]
-    d1 = (g - 1.0) * plus_jump + (1.0 - g) * minus_jump
-    d2 = e3[:-1] * plus_jump + e1[:-1] * minus_jump
-
-    def rows(first, odd, even, last):
-        pairs = jnp.stack((odd, even), axis=1).reshape(-1, odd.shape[-1])
-        return jnp.concatenate((first[None, :], pairs, last[None, :]), axis=0)
-
+    (a, b, c), coupling = toon_matrix(gamma, ep, em, reflectance)
+    d = toon_rhs(gamma, coupling, source_up, source_down, top, bottom, reflectance)
     zero = jnp.zeros_like(top)
-    a = rows(zero, a1, a2, e1[-1] - reflectance * e3[-1])
-    b = rows(gamma[0] + 1.0, b1, b2, e2[-1] - reflectance * e4[-1])
-    c = rows(gamma[0] - 1.0, c1, c2, zero)
-    d = rows(top - minus_up[0], d1, d2, bottom - plus_down[-1] + reflectance * minus_down[-1])
 
     @partial(jax.checkpoint, prevent_cse=False)
     def eliminate(previous, row):
@@ -154,12 +129,6 @@ def solve_thermal_tile(wavelength, pressure, temperature, tau, albedo, asymmetry
     return (weights @ top_flux) * (2.0 * jnp.pi * _FLUX_UNIT)
 
 
-@jax.jit
-def prepare_thermal(axes, species_mu, pressure, temperature, mixing, radius, mass, reference):
-    atmosphere = prepare_atmosphere(pressure, temperature, mixing, species_mu, radius, mass, reference)
-    return atmosphere, prepare_interpolation(axes, atmosphere)
-
-
 @partial(jax.jit, static_argnames=("width", "opacity_unroll", "hard_surface"))
 def thermal_tile(tables, axes, atmosphere, interpolation, wavelength, pressure, temperature,
                  start, width, encoding, opacity_unroll, mask, cloud, surface, hard_surface,
@@ -199,21 +168,12 @@ def thermal_tile(tables, axes, atmosphere, interpolation, wavelength, pressure, 
     return (1.0 - fraction) * full_flux + fraction * hole
 
 
-def prepare_thermal_grids(cloud, surface, wavelength, tile_size):
-    if cloud is not None:
-        grid, properties, patch = cloud
-        cloud = properties, spectral_brackets(grid, wavelength, tile_size), patch
-    grid, reflectance = surface
-    surface = reflectance, None if grid is None else spectral_brackets(grid, wavelength, tile_size)
-    return cloud, surface
-
-
 @partial(jax.jit, static_argnames=("tile_size", "opacity_unroll", "hard_surface"))
 def resident_thermal(tables, axes, species_mu, wavelength, pressure, temperature, mixing, radius,
                      mass, reference, tile_size, encoding, opacity_unroll, mask, cloud, surface, hard_surface):
-    atmosphere, interpolation = prepare_thermal(axes, species_mu, pressure, temperature, mixing,
+    atmosphere, interpolation = prepare_column_optics(axes, species_mu, pressure, temperature, mixing,
                                                 radius, mass, reference)
-    cloud, surface = prepare_thermal_grids(cloud, surface, wavelength, tile_size)
+    cloud, surface = prepare_scattering_grids(cloud, surface, wavelength, tile_size)
     padded = jnp.pad(wavelength, (0, -wavelength.size % tile_size), mode="edge")
     starts = jnp.arange(padded.size // tile_size) * tile_size
 

@@ -29,7 +29,7 @@ def test_transit_matches_experimental(opacity_file, atmosphere, storage, referen
         expected_model.opacities.close()
 
     model = Radtran(filename, species, weights, tile_size=4, wavelength_range=interval, opacity_mode=mode)
-    wavelength, depth = model.spectrum(
+    wavelength, depth = model.transmission_spectrum(
         Atmosphere(pressure, temperature, mixing, reference_pressure=reference),
         Planet(radius=1.1, mass=1.3), star=Star(radius=0.95),
     )
@@ -63,7 +63,7 @@ def test_cloudy_transit_matches_experimental(opacity_file, atmosphere, fraction,
 
     model = Radtran(filename, species, weights, tile_size=3)
     clouds = Clouds(wave, layers, opd, w0, g0, hole_fraction=fraction, hole_opacity_scale=scale)
-    wavelength, depth = model.spectrum(Atmosphere(*atmosphere), Planet(1.1, 1.3), star=Star(0.95),
+    wavelength, depth = model.transmission_spectrum(Atmosphere(*atmosphere), Planet(1.1, 1.3), star=Star(0.95),
                                        clouds=clouds)
     np.testing.assert_array_equal(wavelength, expected.wavelength_um)
     np.testing.assert_allclose(depth, expected.rprs2, rtol=0, atol=2e-9)

@@ -41,9 +41,9 @@ def test_rayleigh_only_streaming_matches_resident(opacity_file, atmosphere):
     disabled = Radtran(*args, tile_size=3, include_rayleigh=False)
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1., 1.), Star(1.)
-    _, expected = resident.spectrum(profile, planet, star=star)
-    _, actual = streamed.spectrum(profile, planet, star=star)
-    _, clear = disabled.spectrum(profile, planet, star=star)
+    _, expected = resident.transmission_spectrum(profile, planet, star=star)
+    _, actual = streamed.transmission_spectrum(profile, planet, star=star)
+    _, clear = disabled.transmission_spectrum(profile, planet, star=star)
 
     assert np.all(actual > clear)
     assert np.all(np.diff(actual) < 0)

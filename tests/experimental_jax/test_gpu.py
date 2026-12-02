@@ -3,7 +3,7 @@ import pytest
 
 jax = pytest.importorskip("jax")
 
-from picaso.experimental_jax import Atmosphere, Clouds, Planet, Radtran, Star, Surface
+from picaso.experimental_jax import Atmosphere, Clouds, Phase, Planet, Radtran, Star, Surface
 
 
 @pytest.fixture(scope="module")
@@ -28,9 +28,9 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
 
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1.2, 1.6), Star(0.95)
-    cpu_wavelength, cpu_depth = reference.spectrum(profile, planet, star=star)
+    cpu_wavelength, cpu_depth = reference.transmission_spectrum(profile, planet, star=star)
     cpu_profile = jax.device_put(profile, reference.device)
-    wavelength, depth = model.spectrum(cpu_profile, planet, star=star)
+    wavelength, depth = model.transmission_spectrum(cpu_profile, planet, star=star)
     assert wavelength.device == depth.device == gpu
     assert wavelength.dtype == depth.dtype == np.dtype(precision)
     np.testing.assert_array_equal(wavelength, np.asarray(cpu_wavelength).astype(precision))
@@ -41,12 +41,12 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
     axes = Atmosphere(None, 0, None, None)
 
     def spectra(batch):
-        return model.spectrum(batch, planet, star=star)[1]
+        return model.transmission_spectrum(batch, planet, star=star)[1]
 
     actual = jax.jit(jax.vmap(spectra, in_axes=(axes,)))(profiles)
     assert actual.device == gpu
     expected = np.stack([
-        reference.spectrum(profile._replace(temperatures=t), planet, star=star)[1]
+        reference.transmission_spectrum(profile._replace(temperatures=t), planet, star=star)[1]
         for t in profiles.temperatures
     ])
     assert np.max(np.abs(expected[0] - expected[1])) > spectrum_tolerance
@@ -54,7 +54,7 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
 
     def gradient(rt):
         def mean_depth(t):
-            return rt.spectrum(profile._replace(temperatures=t), planet, star=star)[1].mean() * 1e6
+            return rt.transmission_spectrum(profile._replace(temperatures=t), planet, star=star)[1].mean() * 1e6
 
         return jax.jit(jax.grad(mean_depth))(jax.device_put(profile.temperatures, rt.device))
 
@@ -91,3 +91,33 @@ def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu):
     expected = np.stack([spectrum(cpu, t) for t in temperatures])
     assert actual.device == gpu and actual.dtype == np.dtype("float32")
     np.testing.assert_allclose(actual, expected, rtol=5e-5)
+
+
+def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu):
+    args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28.0, 44.0])
+    cpu = Radtran(*args, tile_size=3, opacity_mode="streamed")
+    model = Radtran(*args, device="gpu", precision="float32")
+    profile, planet = Atmosphere(*atmosphere), Planet(1.1, 1.2)
+    surface = Surface(True, 0.3)
+    levels = profile.pressures
+    opd = np.full((levels.size - 1, 2), 0.03)
+    cloud = Clouds(np.array([0.65, 1.7]), np.sqrt(levels[:-1] * levels[1:]), opd,
+                   np.full_like(opd, 0.7), np.full_like(opd, 0.5))
+
+    def spectrum(rt, angle):
+        return rt.reflected_spectrum(profile, planet, phase=Phase(angle, 4, 3),
+                                     surface=surface, clouds=cloud).albedo
+
+    angles = np.array([0.0, 0.8])
+    actual = jax.jit(jax.vmap(lambda angle: spectrum(model, angle)))(jax.device_put(angles, gpu))
+    expected = np.stack([spectrum(cpu, angle) for angle in angles])
+    assert actual.device == gpu and actual.dtype == np.dtype("float32")
+    np.testing.assert_allclose(actual, expected, rtol=1e-4)
+
+    objective = jax.jit(jax.grad(lambda angle: spectrum(model, angle).sum()))
+    angle = jax.device_put(np.float32(0.8), gpu)
+    gradient = objective(angle)
+    step = 1e-5
+    reference = (spectrum(cpu, 0.8 + step).sum() - spectrum(cpu, 0.8 - step).sum()) / (2 * step)
+    assert gradient.device == gpu and np.isfinite(gradient)
+    np.testing.assert_allclose(gradient, reference, rtol=5e-4)

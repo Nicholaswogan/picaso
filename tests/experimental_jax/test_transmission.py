@@ -6,20 +6,24 @@ jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 
 from picaso.elements import ELEMENTS
-from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star, opacities
+from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star, TransmissionSpectrum, opacities
 
 
 def _spectrum(model, pressure, temperature, mixing):
-    return model.spectrum(Atmosphere(pressure, temperature, mixing), Planet(1.0, 1.0), star=Star(1.0))[1]
+    return model.transmission_spectrum(Atmosphere(pressure, temperature, mixing), Planet(1.0, 1.0), star=Star(1.0))[1]
 
 
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 def test_transparent_atmosphere_returns_surface_depth(opacity_file, atmosphere, mode):
     model = Radtran(opacity_file(empty=True), ["N2", "CO2"], [28., 44.],
                     tile_size=3, include_rayleigh=False, opacity_mode=mode)
-    actual = _spectrum(model, *atmosphere)
-    assert actual.dtype == jnp.float64
-    np.testing.assert_allclose(actual, np.full(7, (6.3781e8 / 6.957e10)**2), rtol=1e-14)
+    result = model.spectrum(Atmosphere(*atmosphere), Planet(1.0, 1.0), star=Star(1.0))
+    assert Radtran.spectrum is Radtran.transmission_spectrum
+    assert isinstance(result, TransmissionSpectrum)
+    wavelength, depth = result
+    assert wavelength is result.wavelength and depth is result.transit_depth
+    assert depth.dtype == jnp.float64
+    np.testing.assert_allclose(depth, np.full(7, (6.3781e8 / 6.957e10)**2), rtol=1e-14)
 
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
@@ -32,18 +36,19 @@ def test_tiles_batch_and_gradients_through_spectrum(opacity_file, atmosphere, st
     planet, star = Planet(1.0, 1.0), Star(1.0)
 
     def spectra(profile):
-        return tiled.spectrum(profile, planet, star=star)[1]
+        return tiled.transmission_spectrum(profile, planet, star=star)[1]
 
     temps = jnp.stack([temperature, temperature + 5])
     axes = Atmosphere(None, 0, None, None)
     actual = jax.jit(jax.vmap(spectra, in_axes=(axes,)))(inputs._replace(temperatures=temps))
     expected = np.stack([_spectrum(full, pressure, t, mixing) for t in temps])
     np.testing.assert_allclose(actual, expected, rtol=2e-13)
-    _, compiled = jax.jit(tiled.spectrum)(inputs, planet, star=star)
-    np.testing.assert_allclose(compiled, expected[0], rtol=2e-13)
+    compiled = jax.jit(tiled.transmission_spectrum)(inputs, planet, star=star)
+    assert isinstance(compiled, TransmissionSpectrum)
+    np.testing.assert_allclose(compiled.transit_depth, expected[0], rtol=2e-13)
 
     def objective(profile, body, host_star):
-        return tiled.spectrum(profile, body, star=host_star)[1].sum()
+        return tiled.transmission_spectrum(profile, body, star=host_star)[1].sum()
 
     profile_grad, planet_grad, star_grad = jax.jit(jax.grad(objective, argnums=(0, 1, 2)))(
         inputs, planet, star,
@@ -65,7 +70,7 @@ def test_spectrum_requires_mixing_ratio_rows_in_solver_species_order(opacity_fil
     pressure, temperature, mixing = atmosphere
     assert model.species == ("N2", "CO2")
     with pytest.raises(ValueError, match="mixing_ratios"):
-        model.spectrum(Atmosphere(pressure, temperature, mixing[:1]), Planet(1., 1.), star=Star(1.))
+        model.transmission_spectrum(Atmosphere(pressure, temperature, mixing[:1]), Planet(1., 1.), star=Star(1.))
 
 
 @pytest.mark.parametrize("weight_args", [(), (None,)])
@@ -106,12 +111,12 @@ def test_exclude_mol_matches_removing_opacity(opacity_file, atmosphere, mode, ki
     model = Radtran(*args, **options)
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1., 1.), Star(1.)
-    _, unmasked = model.spectrum(profile, planet, star=star)
-    _, masked = model.spectrum(profile, planet, star=star, exclude_mol={"CO2": [kind]})
+    _, unmasked = model.transmission_spectrum(profile, planet, star=star)
+    _, masked = model.transmission_spectrum(profile, planet, star=star, exclude_mol={"CO2": [kind]})
     with h5py.File(filename, "r+") as file:
         del file[dataset]
     reference = Radtran(*args, **options)
-    _, expected = reference.spectrum(profile, planet, star=star)
+    _, expected = reference.transmission_spectrum(profile, planet, star=star)
     assert np.any(unmasked > masked)
     np.testing.assert_allclose(masked, expected, rtol=2e-13)
 
@@ -125,19 +130,19 @@ def test_exclude_rayleigh_and_all_opacity_with_jit(opacity_file, atmosphere):
 
     @jax.jit
     def depth(profile):
-        return model.spectrum(profile, planet, star=star,
+        return model.transmission_spectrum(profile, planet, star=star,
                               exclude_mol={"N2": "rayleigh", "CO2": "rayleigh"})[1]
 
-    np.testing.assert_allclose(depth(profile), without_rayleigh.spectrum(profile, planet, star=star)[1],
+    np.testing.assert_allclose(depth(profile), without_rayleigh.transmission_spectrum(profile, planet, star=star)[1],
                                rtol=2e-13)
-    _, single = model.spectrum(profile, planet, star=star, exclude_mol="CO2")
-    _, by_type = model.spectrum(profile, planet, star=star, exclude_mol={"CO2": "all"})
+    _, single = model.transmission_spectrum(profile, planet, star=star, exclude_mol="CO2")
+    _, by_type = model.transmission_spectrum(profile, planet, star=star, exclude_mol={"CO2": "all"})
     np.testing.assert_array_equal(single, by_type)
     for exclusion in (["N2", "CO2"], {"N2": "all", "CO2": "all"}):
-        _, clear = model.spectrum(profile, planet, star=star, exclude_mol=exclusion)
+        _, clear = model.transmission_spectrum(profile, planet, star=star, exclude_mol=exclusion)
         np.testing.assert_allclose(clear, (6.3781e8 / 6.957e10)**2, rtol=1e-14)
     with pytest.raises(ValueError, match="opacity types"):
-        model.spectrum(profile, planet, star=star, exclude_mol={"CO2": "invalid"})
+        model.transmission_spectrum(profile, planet, star=star, exclude_mol={"CO2": "invalid"})
 
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])

@@ -8,6 +8,8 @@ import jax
 from jax import lax
 import jax.numpy as jnp
 
+from .atmosphere import prepare_atmosphere
+
 _LOG10 = log(10.0)
 
 
@@ -132,3 +134,18 @@ def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, widt
         tau = lax.fori_loop(0, continuum_count, add_continuum, tau,
                             unroll=min(opacity_unroll, continuum_count))
     return tau
+
+
+@jax.jit
+def prepare_column_optics(axes, species_mu, pressure, temperature, mixing, radius, mass, reference):
+    atmosphere = prepare_atmosphere(pressure, temperature, mixing, species_mu, radius, mass, reference)
+    return atmosphere, prepare_interpolation(axes, atmosphere)
+
+
+def prepare_scattering_grids(cloud, surface, wavelength, tile_size):
+    if cloud is not None:
+        grid, properties, patch = cloud
+        cloud = properties, spectral_brackets(grid, wavelength, tile_size), patch
+    grid, reflectance = surface
+    surface = reflectance, None if grid is None else spectral_brackets(grid, wavelength, tile_size)
+    return cloud, surface

@@ -10,15 +10,18 @@ from jax.typing import ArrayLike
 import numpy as np
 
 from .atmosphere import _R_EARTH_CGS
+from .geometry import Phase, reflected_geometry
 from .molecular_weights import get_weights
 from .opacities import ResampledOpacitySource, opacity_mask, select_opacity_rows
-from .opacity_kernels import OpacityTile, spectral_brackets
+from .opacity_kernels import OpacityTile, prepare_column_optics, prepare_scattering_grids, spectral_brackets
 from .rayleigh import cross_sections
-from .thermal import prepare_thermal, prepare_thermal_grids, resident_thermal, thermal_tile
+from .reflected import ReflectedSettings, reflected_tile, resident_reflected
+from .thermal import resident_thermal, thermal_tile
 from .transmission import prepare_spectrum, resident_spectrum, transit_tile
 
 _M_EARTH_CGS = 5.972167867791379e27
 _R_SUN_CGS = 6.957e10
+_AU_CGS = 1.495978707e13
 _DEFAULT_TILE_SIZE = 4096
 # Cap the number of opacity contributions in each unrolled group.
 _GPU_OPACITY_UNROLL = 9
@@ -133,14 +136,15 @@ class Clouds(NamedTuple):
 @jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
 class Surface:
-    """Lower boundary for a thermal emission calculation.
+    """Lower boundary for thermal emission and reflected light.
 
     Parameters
     ----------
     hard_surface : bool, optional
         Use a surface at the bottom level with the bottom-level temperature
         and emissivity equal to one minus reflectance. The default is False,
-        which uses the deep-atmosphere boundary.
+        which uses the deep-atmosphere boundary for thermal emission.
+        Reflected light uses the supplied lower-boundary reflectance.
     reflectance : float or array_like, optional
         Reflectance in [0, 1]. The default is 0.0. An array requires
         `wavelength` and is interpolated linearly with constant endpoints.
@@ -159,6 +163,21 @@ class Surface:
     @classmethod
     def tree_unflatten(cls, hard_surface, children):
         return cls(hard_surface, *children)
+
+
+class TransmissionSpectrum(NamedTuple):
+    """Transmission spectrum and its wavelength grid.
+
+    Attributes
+    ----------
+    wavelength : jax.Array, shape (n_wavelengths,)
+        Selected wavelength grid in microns.
+    transit_depth : jax.Array, shape (n_wavelengths,)
+        Dimensionless fraction of stellar light blocked at each wavelength.
+    """
+
+    wavelength: jax.Array
+    transit_depth: jax.Array
 
 
 class ThermalSpectrum(NamedTuple):
@@ -181,8 +200,28 @@ class ThermalSpectrum(NamedTuple):
     fpfs: Optional[jax.Array] = None
 
 
+class ReflectedSpectrum(NamedTuple):
+    """Top-of-atmosphere reflected spectrum.
+
+    Attributes
+    ----------
+    wavelength : jax.Array
+        Selected wavelength grid in microns.
+    albedo : jax.Array
+        Disk-integrated, phase-dependent reflected albedo. At full phase
+        this is the geometric albedo.
+    fpfs : jax.Array or None
+        Dimensionless planet-to-star reflected flux ratio, if the orbital
+        distance was provided.
+    """
+
+    wavelength: jax.Array
+    albedo: jax.Array
+    fpfs: Optional[jax.Array] = None
+
+
 class Radtran:
-    """Transmission and thermal emission solver using resampled HDF5 opacities.
+    """Transmission, thermal emission, and reflected light with resampled opacities.
 
     Parameters
     ----------
@@ -349,8 +388,8 @@ class Radtran:
         """Species names in mixing-ratio row order."""
         return self._species
 
-    def spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star,
-                 clouds: Optional[Clouds] = None, exclude_mol=None):
+    def transmission_spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star,
+                              clouds: Optional[Clouds] = None, exclude_mol=None) -> TransmissionSpectrum:
         """Compute a transmission spectrum for one atmosphere.
 
         Parameters
@@ -378,10 +417,8 @@ class Radtran:
 
         Returns
         -------
-        wavelength : jax.Array, shape (n_wavelengths,)
-            Selected wavelength grid in microns.
-        transit_depth : jax.Array, shape (n_wavelengths,)
-            Dimensionless fraction of stellar light blocked at each wavelength.
+        result : TransmissionSpectrum
+            Wavelengths and transit depths on the selected JAX device.
 
         Raises
         ------
@@ -406,7 +443,7 @@ class Radtran:
         inputs must already satisfy their documented grid and value constraints.
         """
         if not isinstance(star, Star):
-            raise TypeError("spectrum expects a Star input")
+            raise TypeError("transmission_spectrum expects a Star input")
         pressure, temperature, mixing, radius, mass, reference = self._column_inputs(atmosphere, planet)
         star_radius = jax.device_put(jnp.asarray(star.radius, dtype=self._dtype), self._device)
         if star_radius.ndim != 0:
@@ -419,7 +456,9 @@ class Radtran:
                                       self._opacity_unroll, mask, cloud)
         else:
             depth = self._streamed_spectrum(inputs, mask, cloud)
-        return self.wavelength, depth
+        return TransmissionSpectrum(self.wavelength, depth)
+
+    spectrum = transmission_spectrum
 
     def thermal_spectrum(self, atmosphere: Atmosphere, planet: Planet, *,
                          surface: Optional[Surface] = None, star: Optional[Star] = None,
@@ -447,7 +486,7 @@ class Radtran:
             arrays for thermal calculations. The default is None. For
             patchy clouds, the two column fluxes are mixed by area.
         exclude_mol : str, list, tuple, set, dict, or None, optional
-            Opacity contributions to omit. Uses the same rules as `spectrum`.
+            Opacity contributions to omit. See `transmission_spectrum`.
 
         Returns
         -------
@@ -465,10 +504,7 @@ class Radtran:
         """
         inputs = self._column_inputs(atmosphere, planet)
         cloud, mask = self._scene_inputs(clouds, inputs[0], exclude_mol, scattering=True)
-        surface = Surface() if surface is None else surface
-        if not isinstance(surface, Surface) or not isinstance(surface.hard_surface, bool):
-            raise TypeError("surface must be a Surface with a boolean hard_surface")
-        surface_props = self._spectral_input(surface.wavelength, surface.reflectance, "surface", 0., 1.)
+        surface, surface_props = self._surface_inputs(surface)
         stellar = self._stellar_input(star, stellar_spectrum)
         if self._source is None:
             flux = resident_thermal(self._tables, self._axes, self._species_mu, self.wavelength, *inputs,
@@ -482,6 +518,91 @@ class Radtran:
         radius, grid, spectrum = stellar
         ratio = (inputs[3] / radius)**2 * (flux / jnp.interp(self.wavelength, grid, spectrum))
         return ThermalSpectrum(self.wavelength, flux, ratio)
+
+    def reflected_spectrum(self, atmosphere: Atmosphere, planet: Planet, *,
+                           settings: Optional[ReflectedSettings] = None, phase: Optional[Phase] = None,
+                           surface: Optional[Surface] = None, clouds: Optional[Clouds] = None,
+                           orbital_distance=None, exclude_mol=None):
+        """Compute the reflected spectrum of a horizontally uniform planet.
+
+        Parameters
+        ----------
+        atmosphere : Atmosphere
+            Vertical profile with mixing ratios in this solver's species order.
+        planet : Planet
+            Reference radius and planetary mass.
+        settings : ReflectedSettings or None, optional
+            Toon scattering options. The default uses quadrature coefficients,
+            TTHG_ray direct scattering, N=2 diffuse scattering, and the
+            delta-Eddington correction.
+        phase : Phase or None, optional
+            Phase angle and disk quadrature. The default is symmetric full
+            phase. For a phase curve, supply a Phase with fixed node counts.
+        surface : Surface or None, optional
+            Lambertian lower-boundary reflectance. A spectral reflectance is
+            interpolated to the model wavelengths. The default is zero
+            reflectance. Reflection uses the reflectance directly.
+        clouds : Clouds or None, optional
+            Layer optical properties with explicit `w0` and `g0` arrays. For
+            patchy clouds, the column intensities are mixed by area.
+        orbital_distance : float or None, optional
+            Planet-star separation in AU for the reflected flux ratio. The
+            default returns albedo alone.
+        exclude_mol : str, list, tuple, set, dict, or None, optional
+            Opacity contributions to omit. See `transmission_spectrum`.
+
+        Returns
+        -------
+        result : ReflectedSpectrum
+            Wavelength, phase-dependent albedo, and optional flux ratio.
+
+        Notes
+        -----
+        This is the top-of-atmosphere Toon spectrum with elastic Rayleigh
+        scattering. The incident stellar spectrum cancels in the normalized
+        elastic albedo. The delta-Eddington correction uses the cloud share
+        of scattering, so mixed cloud and Rayleigh optics can differ from
+        core PICASO. Resident mode supports JAX transforms with fixed
+        quadrature sizes and scattering choices. Streamed mode is eager.
+        """
+        inputs = self._column_inputs(atmosphere, planet)
+        cloud, mask = self._scene_inputs(clouds, inputs[0], exclude_mol, scattering=True)
+        _, surface_props = self._surface_inputs(surface)
+        settings = ReflectedSettings() if settings is None else settings
+        if not isinstance(settings, ReflectedSettings):
+            raise TypeError("settings must be a ReflectedSettings object")
+        leaves, options = settings.tree_flatten()
+        names = ("frac_a", "frac_b", "frac_c", "constant_back", "constant_forward")
+        bounds = ((-np.inf, np.inf), (-np.inf, np.inf), (0.0, np.inf), (-1.0, 1.0), (-1.0, 1.0))
+        values = [self._spectral_input(None, value, name, *bound)[1]
+                  for value, name, bound in zip(leaves, names, bounds)]
+        settings = ReflectedSettings.tree_unflatten(options, values)
+        if phase is not None:
+            if not isinstance(phase, Phase):
+                raise TypeError("phase must be a Phase object")
+            _, angle = self._spectral_input(None, phase.angle, "phase angle", 0.0,
+                                            self._dtype.type(2.0 * np.pi))
+            phase = Phase(angle, phase.num_gangle, phase.num_tangle)
+        distance = None
+        if orbital_distance is not None:
+            _, distance = self._spectral_input(None, orbital_distance, "orbital distance",
+                                               np.finfo(self._dtype).tiny, np.inf)
+
+        if self._source is None:
+            albedo = resident_reflected(self._tables, self._axes, self._species_mu, self.wavelength, inputs,
+                                        self._tile_size, self._encoding, self._opacity_unroll, mask,
+                                        cloud, surface_props, phase, settings)
+        else:
+            self._require_eager((inputs, cloud, surface_props, phase, settings, distance))
+            albedo = self._streamed_reflected(inputs, mask, cloud, surface_props, phase, settings)
+        flux_ratio = None if distance is None else albedo * ((inputs[3] / _AU_CGS) / distance)**2
+        return ReflectedSpectrum(self.wavelength, albedo, flux_ratio)
+
+    def _surface_inputs(self, surface):
+        surface = Surface() if surface is None else surface
+        if not isinstance(surface, Surface) or not isinstance(surface.hard_surface, bool):
+            raise TypeError("surface must be a Surface with a boolean hard_surface")
+        return surface, self._spectral_input(surface.wavelength, surface.reflectance, "surface", 0., 1.)
 
     def _column_inputs(self, atmosphere, planet):
         if not isinstance(atmosphere, Atmosphere) or not isinstance(planet, Planet):
@@ -511,7 +632,7 @@ class Radtran:
         if not isinstance(clouds, Clouds):
             raise TypeError("clouds must be a Clouds object")
         if scattering and (clouds.w0 is None or clouds.g0 is None):
-            raise ValueError("thermal clouds require w0 and g0")
+            raise ValueError("scattering clouds require w0 and g0")
         wavelength, opd = (
             jax.device_put(jnp.asarray(value, dtype=self._dtype), self._device)
             for value in (clouds.wavelength, clouds.opd)
@@ -618,8 +739,8 @@ class Radtran:
         return self._streamed_tiles(interpolation, evaluate)
 
     def _streamed_thermal(self, inputs, mask, cloud, surface, hard_surface):
-        atmosphere, interpolation = prepare_thermal(self._axes, self._species_mu, *inputs)
-        cloud, surface = prepare_thermal_grids(cloud, surface, self.wavelength, self._tile_size)
+        atmosphere, interpolation = prepare_column_optics(self._axes, self._species_mu, *inputs)
+        cloud, surface = prepare_scattering_grids(cloud, surface, self.wavelength, self._tile_size)
         pressure, temperature = inputs[:2]
 
         def evaluate(tables, packed, start, wavelength):
@@ -627,6 +748,19 @@ class Radtran:
             return thermal_tile(tables, self._axes, atmosphere, packed, wavelength, pressure, temperature,
                                 0, self._tile_size, self._encoding, self._opacity_unroll, mask, cloud,
                                 surface, hard_surface, start)
+
+        return self._streamed_tiles(interpolation, evaluate)
+
+    def _streamed_reflected(self, inputs, mask, cloud, surface, phase, settings):
+        atmosphere, interpolation = prepare_column_optics(self._axes, self._species_mu, *inputs)
+        cloud, surface = prepare_scattering_grids(cloud, surface, self.wavelength, self._tile_size)
+        with jax.default_device(self._device):
+            geometry = reflected_geometry(phase, self._dtype)
+
+        def evaluate(tables, packed, start, wavelength):
+            return reflected_tile(tables, self._axes, atmosphere, packed, 0, self._tile_size,
+                                  self._encoding, self._opacity_unroll, mask, cloud, surface,
+                                  geometry, settings, start)
 
         return self._streamed_tiles(interpolation, evaluate)
 
@@ -647,4 +781,7 @@ class Radtran:
         return jax.device_put(spectrum, self._device)
 
 
-__all__ = ["Atmosphere", "Clouds", "Planet", "Radtran", "Star", "StellarSpectrum", "Surface", "ThermalSpectrum"]
+__all__ = [
+    "Atmosphere", "Clouds", "Phase", "Planet", "Radtran", "ReflectedSettings", "ReflectedSpectrum",
+    "Star", "StellarSpectrum", "Surface", "ThermalSpectrum", "TransmissionSpectrum",
+]

@@ -82,11 +82,11 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
 ### Spectrum interface
 
 - Follow the experimental Numba call style with
-  `radtran.spectrum(atmosphere, planet, star=star)`. Return wavelengths and
-  spectra on the selected RT grid. Batched spectra have leading batch axes
-  and a final wavelength axis. A caller can define its own binning,
-  likelihood, and inverse problem. In resident GPU mode the outputs stay
-  on device unless the caller transfers them.
+  `radtran.transmission_spectrum(atmosphere, planet, star=star)`. Return
+  wavelengths and spectra on the selected RT grid. Batched spectra have
+  leading batch axes and a final wavelength axis. A caller can define its
+  own binning, likelihood, and inverse problem. In resident GPU mode the
+  outputs stay on device unless the caller transfers them.
 - Set the species names, their order, and their molecular weights when
   initializing `Radtran`. This fixes the species layout and determines
   which opacity tables to load or stream. Include background gases in the
