@@ -180,13 +180,14 @@ def _solve_factored(factors, rhs):
     lower, upper, inv_pivot = factors
 
     @partial(jax.checkpoint, prevent_cse=False)
-    def eliminate(previous, row):
-        a, inv, d = row
+    def eliminate(previous, index):
+        a, inv, d = lower[index], inv_pivot[index], rhs[index]
         value = (d - a * previous) * inv
         return value, value
 
     zero = jnp.zeros_like(rhs[0])
-    _, values = lax.scan(eliminate, zero, (lower, inv_pivot, rhs))
+    # Index the captured arrays so vmap can keep the RHS in batch-major order.
+    _, values = lax.scan(eliminate, zero, jnp.arange(rhs.shape[0]))
 
     @partial(jax.checkpoint, prevent_cse=False)
     def back_substitute(next_value, row):
@@ -284,13 +285,15 @@ def _reflected_angle(geometry, coefficients, optics, reflectance, direct_phase, 
                 + forced_source * _integrated_beam_difference(diffuse.dtau, inv_incident, eigenvalue, inv_viewing)
                 + g_source * _positive_mode(diffuse.dtau, eigenvalue, viewing)
                 + h_source * -jnp.expm1(-growth - diffuse.dtau * inv_viewing) / (eigenvalue * viewing + 1.0))
+    sources = single + multiple
 
     @partial(jax.checkpoint, prevent_cse=False)
-    def propagate(intensity, layer):
-        tau, contribution = layer
+    def propagate(intensity, index):
+        tau, contribution = diffuse.dtau[index], sources[index]
         return intensity * jnp.exp(-tau * inv_viewing) + contribution, None
 
-    intensity, _ = lax.scan(propagate, boundary, (diffuse.dtau, single + multiple), reverse=True)
+    # Use the same indexed sweep for the per-angle source terms.
+    intensity, _ = lax.scan(propagate, boundary, jnp.arange(diffuse.dtau.shape[0]), reverse=True)
     return intensity
 
 
