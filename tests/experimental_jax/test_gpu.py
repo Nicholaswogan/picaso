@@ -3,7 +3,7 @@ import pytest
 
 jax = pytest.importorskip("jax")
 
-from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star
+from picaso.experimental_jax import Atmosphere, Clouds, Planet, Radtran, Star, Surface
 
 
 @pytest.fixture(scope="module")
@@ -68,3 +68,26 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
 def test_gpu_requires_resident_opacities(opacity_file):
     with pytest.raises(ValueError, match="GPU execution requires resident opacities"):
         Radtran(opacity_file(), ["N2", "CO2"], [28., 44.], device="gpu", opacity_mode="streamed")
+
+
+def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu):
+    args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28.0, 44.0])
+    cpu = Radtran(*args, tile_size=3)
+    model = Radtran(*args, device="gpu", precision="float32")
+    profile, planet = Atmosphere(*atmosphere), Planet(1.1, 1.2)
+    levels = profile.pressures
+    opd = np.full((levels.size - 1, 2), 0.03)
+    cloud = Clouds(np.array([0.65, 1.7]), np.sqrt(levels[:-1] * levels[1:]), opd,
+                   np.full_like(opd, 0.7), np.full_like(opd, 0.5),
+                   hole_fraction=0.4, hole_opacity_scale=0.3)
+    surface = Surface(True, np.array([0.2, 0.35]), np.array([0.65, 1.7]))
+
+    def spectrum(rt, temperature):
+        return rt.thermal_spectrum(profile._replace(temperatures=temperature), planet,
+                                   surface=surface, clouds=cloud).flux
+
+    temperatures = np.stack((profile.temperatures, profile.temperatures + 20))
+    actual = jax.jit(jax.vmap(lambda t: spectrum(model, t)))(jax.device_put(temperatures, gpu))
+    expected = np.stack([spectrum(cpu, t) for t in temperatures])
+    assert actual.device == gpu and actual.dtype == np.dtype("float32")
+    np.testing.assert_allclose(actual, expected, rtol=5e-5)

@@ -4,7 +4,8 @@ import pytest
 jax = pytest.importorskip("jax")
 
 from picaso import fluxes
-from picaso.experimental_jax.transmission import PreparedAtmosphere, prepare_geometry, solve_tile
+from picaso.experimental_jax.atmosphere import PreparedAtmosphere
+from picaso.experimental_jax.transmission import prepare_geometry, solve_tile
 
 
 def test_transit_kernel_matches_core_at_matched_geometry_and_opacity():
