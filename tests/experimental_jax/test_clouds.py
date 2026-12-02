@@ -1,0 +1,89 @@
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+import jax.numpy as jnp
+
+from picaso.experimental_jax import Atmosphere, Clouds, Planet, Radtran, Star
+
+
+@pytest.fixture
+def clouds(atmosphere):
+    levels = atmosphere[0]
+    pressure = np.sqrt(levels[:-1] * levels[1:])
+    opd = np.arange(1., 13.).reshape(4, 3) * 0.002
+    return Clouds(np.array([0.85, 1.1, 1.55]), pressure, opd)
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("mode", ["resident", "streamed"])
+def test_clouds_interpolate_on_partial_tiles(opacity_file, atmosphere, clouds, mode, precision):
+    model = Radtran(opacity_file("log10_uint16"), ["N2", "CO2"], tile_size=2,
+                    wavelength_range=(0.75, 1.75), opacity_mode=mode, precision=precision)
+    profile = Atmosphere(*atmosphere)
+    planet, star = Planet(1.0, 1.0), Star(1.0)
+
+    def depth(cloud=None):
+        return model.spectrum(profile, planet, star=star, clouds=cloud)[1]
+
+    wavelength = np.asarray(model.wavelength)
+    interpolated = np.stack([np.interp(wavelength, clouds.wavelength, row) for row in clouds.opd])
+    expected = depth(clouds._replace(wavelength=wavelength, opd=interpolated))
+    actual = depth(clouds)
+    assert actual.dtype == np.dtype(precision)
+    np.testing.assert_allclose(actual, expected, rtol=2e-7 if precision == "float32" else 2e-13)
+    assert np.all(actual > depth())
+    np.testing.assert_array_equal(depth(clouds._replace(opd=np.zeros_like(clouds.opd))), depth())
+
+    gray = clouds._replace(wavelength=[1.0], opd=clouds.opd[:, :1])
+    constant = clouds._replace(opd=np.repeat(gray.opd, clouds.wavelength.size, axis=1))
+    np.testing.assert_allclose(depth(gray), depth(constant),
+                               rtol=2e-7 if precision == "float32" else 2e-13)
+
+
+def test_clouds_batch_and_gradients(opacity_file, atmosphere, clouds):
+    model = Radtran(opacity_file(), ["N2", "CO2"], tile_size=3)
+    profile = Atmosphere(*atmosphere)
+    planet, star = Planet(1.0, 1.0), Star(1.0)
+
+    def depth(temperature, cloud):
+        return model.spectrum(profile._replace(temperatures=temperature), planet,
+                              star=star, clouds=cloud)[1]
+
+    temperatures = jnp.stack([profile.temperatures, profile.temperatures + 10])
+    layers = jnp.stack([clouds.pressure, clouds.pressure])
+    opds = jnp.stack([clouds.opd, 2 * clouds.opd])
+    batched_clouds = clouds._replace(pressure=layers, opd=opds)
+    axes = Clouds(None, 0, 0)
+    actual = jax.jit(jax.vmap(depth, in_axes=(0, axes)))(temperatures, batched_clouds)
+    expected = [depth(t, clouds._replace(opd=o)) for t, o in zip(temperatures, opds)]
+    np.testing.assert_allclose(actual, np.stack(expected), rtol=2e-13)
+
+    shared = jax.jit(jax.vmap(depth, in_axes=(0, None)))(temperatures, clouds)
+    np.testing.assert_allclose(shared, np.stack([depth(t, clouds) for t in temperatures]), rtol=2e-13)
+
+    def objective(opd):
+        return depth(temperatures[0], clouds._replace(opd=opd)).sum()
+
+    grad = jax.jit(jax.grad(objective))(clouds.opd)
+    step = 1e-6
+    numerical = (objective(clouds.opd + step) - objective(clouds.opd - step)) / (2 * step)
+    assert np.all(grad > 0)
+    np.testing.assert_allclose(grad.sum(), numerical, rtol=1e-7)
+
+
+def test_cloud_input_validation(opacity_file, atmosphere, clouds):
+    model = Radtran(opacity_file(), ["N2", "CO2"])
+    profile = Atmosphere(*atmosphere)
+    planet, star = Planet(1.0, 1.0), Star(1.0)
+    for invalid, message in (
+        (clouds._replace(wavelength=clouds.wavelength[::-1]), "strictly increasing"),
+        (clouds._replace(pressure=clouds.pressure * 1.02), "must match the atmospheric layer"),
+        (clouds._replace(pressure=profile.pressures), "one entry per atmospheric layer"),
+        (clouds._replace(opd=clouds.opd.T), "cloud opd must have shape"),
+        (clouds._replace(opd=-clouds.opd), "cloud opd must be finite and within"),
+        (clouds._replace(w0=np.zeros_like(clouds.opd) + 1.01), "cloud w0 must be finite and within"),
+        (clouds._replace(g0=clouds.opd.T), "cloud g0 must have shape"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            model.spectrum(profile, planet, star=star, clouds=invalid)

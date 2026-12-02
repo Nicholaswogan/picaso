@@ -145,6 +145,15 @@ def _bracket(grid, values):
     return left, right, weight
 
 
+@partial(jax.jit, static_argnames=("width",))
+def cloud_brackets(grid, wavelength, width):
+    if grid.size == 1:
+        return None
+    # The last RT tile can extend beyond the selected wavelength grid.
+    padded = jnp.pad(wavelength, (0, -wavelength.size % width), mode="edge")
+    return _bracket(grid, padded)
+
+
 def prepare_interpolation(axes, atmosphere):
     molecular, continuum = None, None
     if axes.molecular_species.size:
@@ -242,23 +251,37 @@ def prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
 
 
 @partial(jax.jit, static_argnames=("width", "opacity_unroll"))
-def transit_tile(tables, axes, prepared, start, width, encoding=None, opacity_unroll=1, mask=None):
+def transit_tile(tables, axes, prepared, start, width, encoding=None, opacity_unroll=1, mask=None,
+                 cloud=None, cloud_start=0):
     atmosphere, geometry, interpolation = prepared
     tau = opacity_tile(tables, axes, atmosphere, interpolation, start, width, encoding, opacity_unroll, mask)
+    if cloud is not None:
+        opd, brackets = cloud
+        if brackets is not None:
+            left, right, weight = (
+                lax.dynamic_slice_in_dim(array, cloud_start, width) for array in brackets
+            )
+            opd = (1.0 - weight) * opd[:, left] + weight * opd[:, right]
+        tau = tau + opd
     return solve_tile(tau, geometry)
 
 
 @partial(jax.jit, static_argnames=("tile_size", "opacity_unroll"))
 def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperature,
                       mixing, radius, mass, star_radius, reference, tile_size, encoding,
-                      opacity_unroll=1, mask=None):
+                      opacity_unroll=1, mask=None, cloud=None):
     prepared = prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
                                 radius, mass, star_radius, reference)
     starts = jnp.arange(tables.rayleigh.shape[-1] // tile_size) * tile_size
+    cloud_opacity = None
+    if cloud is not None:
+        grid, opd = cloud
+        cloud_opacity = opd, cloud_brackets(grid, wavelength, tile_size)
 
     @jax.checkpoint
     def compute(start):
-        return transit_tile(tables, axes, prepared, start, tile_size, encoding, opacity_unroll, mask)
+        return transit_tile(tables, axes, prepared, start, tile_size, encoding, opacity_unroll, mask,
+                            cloud_opacity, start)
 
     tiled = lax.map(compute, starts)
     return tiled.reshape(-1)[:wavelength.size]

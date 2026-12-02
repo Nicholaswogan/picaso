@@ -1,7 +1,7 @@
 """Standalone experimental JAX radiative transfer."""
 
 import operator
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 import jax
 import jax.numpy as jnp
@@ -11,7 +11,9 @@ import numpy as np
 from .molecular_weights import get_weights
 from .opacities import ResampledOpacitySource, opacity_mask, select_opacity_rows
 from .rayleigh import cross_sections
-from .transmission import OpacityTile, _R_EARTH_CGS, prepare_spectrum, resident_spectrum, transit_tile
+from .transmission import (
+    OpacityTile, _R_EARTH_CGS, cloud_brackets, prepare_spectrum, resident_spectrum, transit_tile,
+)
 
 _M_EARTH_CGS = 5.972167867791379e27
 _R_SUN_CGS = 6.957e10
@@ -72,8 +74,36 @@ class Star(NamedTuple):
     radius: ArrayLike
 
 
+class Clouds(NamedTuple):
+    """Layer optical properties of a horizontally uniform cloud.
+
+    Parameters
+    ----------
+    wavelength : array_like, shape (n_cloud_wavelengths,)
+        Finite, positive, strictly increasing wavelengths in microns. A
+        single wavelength gives wavelength-independent optical properties.
+    pressure : array_like, shape (n_layers,)
+        Layer pressures in bar, in atmospheric order. Each must match the
+        geometric mean of the corresponding pair of atmospheric levels.
+    opd : array_like, shape (n_layers, n_cloud_wavelengths)
+        Finite, nonnegative vertical extinction optical depth of each layer.
+    w0 : array_like or None, optional
+        Single-scattering albedo in [0, 1], with the same shape as `opd`.
+        The default is None. Transmission does not use this property.
+    g0 : array_like or None, optional
+        Scattering asymmetry in [-1, 1], with the same shape as `opd`.
+        The default is None. Transmission does not use this property.
+    """
+
+    wavelength: ArrayLike
+    pressure: ArrayLike
+    opd: ArrayLike
+    w0: Optional[ArrayLike] = None
+    g0: Optional[ArrayLike] = None
+
+
 class Radtran:
-    """Clear-sky transmission solver using resampled HDF5 opacities.
+    """Transmission solver using resampled HDF5 opacities.
 
     Parameters
     ----------
@@ -240,8 +270,9 @@ class Radtran:
         """Species names in mixing-ratio row order."""
         return self._species
 
-    def spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star, exclude_mol=None):
-        """Compute a clear-sky transmission spectrum for one atmosphere.
+    def spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star,
+                 clouds: Optional[Clouds] = None, exclude_mol=None):
+        """Compute a transmission spectrum for one atmosphere.
 
         Parameters
         ----------
@@ -251,6 +282,10 @@ class Radtran:
             Planetary radius at the reference pressure and planetary mass.
         star : Star
             Stellar radius.
+        clouds : Clouds or None, optional
+            Layer cloud optical properties. Extinction is interpolated
+            linearly in wavelength and held constant beyond each endpoint.
+            The default is None for a clear atmosphere.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Species whose opacity contributions to omit. A name or
             collection of names omits all contributions from those species.
@@ -276,7 +311,7 @@ class Radtran:
         ValueError
             If the pressure, temperature, or mixing-ratio shapes are invalid
             or the reference pressure, radii, or mass are nonscalar. Also
-            raised for invalid exclusion types.
+            raised for invalid cloud inputs or exclusion types.
 
         Notes
         -----
@@ -287,7 +322,8 @@ class Radtran:
         a grid cell. Profiles without a finite hydrostatic solution return
         NaN transit depths. Streamed mode uses host file I/O and requires
         an eager call. When using JAX transformations, capture exclusions
-        in the function being transformed.
+        in the function being transformed. Under JAX transformations, cloud
+        inputs must already satisfy their documented grid and value constraints.
         """
         if (not isinstance(atmosphere, Atmosphere)
                 or not isinstance(planet, Planet)
@@ -307,25 +343,68 @@ class Radtran:
             raise ValueError("radii, mass, and reference pressure must be scalars")
         inputs = (pressure, temperature, mixing, radius * _R_EARTH_CGS,
                   mass * _M_EARTH_CGS, star_radius * _R_SUN_CGS, reference)
+        cloud = None
+        if clouds is not None:
+            cloud = self._cloud_inputs(clouds, pressure)
         mask = opacity_mask(self.species, exclude_mol)
         if mask is not None:
             mask = jax.device_put(mask, self._device)
         if self._source is None:
             depth = resident_spectrum(self._tables, self._axes, self._species_mu,
                                       self.wavelength, *inputs, self._tile_size, self._encoding,
-                                      self._opacity_unroll, mask)
+                                      self._opacity_unroll, mask, cloud)
         else:
-            depth = self._streamed_spectrum(inputs, mask)
+            depth = self._streamed_spectrum(inputs, mask, cloud)
         return self.wavelength, depth
 
-    def _streamed_spectrum(self, inputs, mask):
-        if any(isinstance(value, jax.core.Tracer) for value in inputs):
+    def _cloud_inputs(self, clouds, pressure):
+        if not isinstance(clouds, Clouds):
+            raise TypeError("clouds must be a Clouds object")
+        wavelength, opd = (
+            jax.device_put(jnp.asarray(value, dtype=self._dtype), self._device)
+            for value in (clouds.wavelength, clouds.opd)
+        )
+        if wavelength.ndim != 1 or wavelength.size == 0:
+            raise ValueError("cloud wavelength must be a nonempty one-dimensional grid")
+        if np.shape(clouds.pressure) != (pressure.size - 1,):
+            raise ValueError("cloud pressure must have one entry per atmospheric layer")
+        shape = (pressure.size - 1, wavelength.size)
+        for name, value in (("opd", opd), ("w0", clouds.w0), ("g0", clouds.g0)):
+            if value is not None and np.shape(value) != shape:
+                raise ValueError(f"cloud {name} must have shape (layers, cloud wavelengths)")
+
+        if not any(isinstance(value, jax.core.Tracer) for value in (pressure, wavelength, opd)):
+            grid = np.asarray(clouds.wavelength, dtype=self._dtype)
+            if not (np.isfinite(grid).all() and (grid > 0).all() and (np.diff(grid) > 0).all()):
+                raise ValueError("cloud wavelengths must be finite, positive, and strictly increasing")
+            root_pressure = np.sqrt(np.asarray(pressure))
+            if not isinstance(clouds.pressure, jax.core.Tracer) and not np.allclose(
+                clouds.pressure, root_pressure[:-1] * root_pressure[1:], rtol=1e-6, atol=0,
+            ):
+                raise ValueError("cloud pressure grid must match the atmospheric layer pressures")
+            for name, value, low, high in (
+                ("opd", clouds.opd, 0, np.inf), ("w0", clouds.w0, 0, 1), ("g0", clouds.g0, -1, 1),
+            ):
+                if value is None or isinstance(value, jax.core.Tracer):
+                    continue
+                array = value if isinstance(value, jax.Array) else np.asarray(value)
+                xp = jnp if isinstance(array, jax.Array) else np
+                if not xp.all(xp.isfinite(array) & (array >= low) & (array <= high)):
+                    raise ValueError(f"cloud {name} must be finite and within [{low}, {high}]")
+        return wavelength, opd
+
+    def _streamed_spectrum(self, inputs, mask, cloud):
+        if any(isinstance(value, jax.core.Tracer) for value in jax.tree_util.tree_leaves((inputs, cloud))):
             raise TypeError("streamed spectra use host HDF5 I/O and require an eager call")
         atmosphere, geometry, interpolation = prepare_spectrum(self._axes, self._species_mu, *inputs)
         rows, packed = select_opacity_rows(interpolation)
         prepared = atmosphere, geometry, jax.device_put(packed, self._device)
         tile = self._source.allocate_packed(self._tile_size, rows)
         depth = np.empty(self.wavelength.shape, dtype=self._dtype)
+        cloud_opacity = None
+        if cloud is not None:
+            grid, opd = cloud
+            cloud_opacity = opd, cloud_brackets(grid, self.wavelength, self._tile_size)
         with self._source.open() as file:
             for start in range(0, self.wavelength.size, self._tile_size):
                 count = self._source.read_packed(file, start, tile, rows)
@@ -333,10 +412,11 @@ class Radtran:
                 tables = OpacityTile(*self._put_inputs(tile),
                                      self._rayleigh_tile(wavelength, self._tile_size))
                 result = transit_tile(tables, self._axes, prepared, 0, self._tile_size, self._encoding,
-                                      opacity_unroll=self._opacity_unroll, mask=mask)
+                                      opacity_unroll=self._opacity_unroll, mask=mask, cloud=cloud_opacity,
+                                      cloud_start=start)
                 # Synchronize before the next read overwrites the host tile.
                 depth[start:start + count] = np.asarray(result)[:count]
         return jax.device_put(depth, self._device)
 
 
-__all__ = ["Atmosphere", "Planet", "Radtran", "Star"]
+__all__ = ["Atmosphere", "Clouds", "Planet", "Radtran", "Star"]
