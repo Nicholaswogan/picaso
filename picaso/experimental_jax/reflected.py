@@ -14,7 +14,7 @@ from .geometry import reflected_geometry
 from .opacity_kernels import (
     accumulate_gas_tau, interpolate_tile, prepare_column_optics, prepare_scattering_grids, rayleigh_tau,
 )
-from .toon import toon_matrix, toon_rhs
+from .toon import layer_ratio, toon_matrix, toon_rhs
 
 
 @jax.tree_util.register_pytree_node_class
@@ -96,14 +96,12 @@ def reflected_optics(gas, rayleigh, cloud_depth, cloud_albedo, asymmetry, delta_
     dtau = gas + rayleigh + cloud_depth
     cloud_scattering = cloud_depth * cloud_albedo
     scatter = rayleigh + cloud_scattering
-    safe_scatter = jnp.where(scatter > 0.0, scatter, 1.0)
-    cloud_fraction, ray_fraction = cloud_scattering / safe_scatter, rayleigh / safe_scatter
+    cloud_fraction, ray_fraction = layer_ratio(cloud_scattering, scatter), layer_ratio(rayleigh, scatter)
     asymmetry = jnp.asarray(asymmetry, dtype=dtau.dtype)
     g = jnp.broadcast_to(jnp.where(cloud_scattering > 0.0, asymmetry, 0.0), dtau.shape)
     # Keep the original undelta-scaled Rayleigh convention of the core solver.
     ceiling = 1.0 - max(1e-8, jnp.finfo(dtau.dtype).eps / 2.0)
-    albedo = jnp.minimum((0.99999 * rayleigh + cloud_scattering) /
-                         jnp.where(dtau > 0.0, dtau, 1.0), ceiling)
+    albedo = jnp.minimum(layer_ratio(0.99999 * rayleigh + cloud_scattering, dtau), ceiling)
     original = _Optics(dtau, _cumulative(dtau), albedo, g)
     if delta_eddington:
         # The forward peak belongs to cloud scattering. Keep Rayleigh in
@@ -203,7 +201,10 @@ def _positive_mode(tau, eigenvalue, viewing):
     x = tau / viewing
     mode = eigenvalue * viewing - 1.0
     # Integrate the capped mode consistently and evaluate the resonant limit.
-    mode = jnp.where(eigenvalue * tau > 35.0, 35.0 * viewing / jnp.where(tau > 0.0, tau, 1.0) - 1.0, mode)
+    # Guard the division with the branch condition itself: for tiny tau the unselected 35 / tau
+    # branch still has a 1 / tau**2 derivative, which overflows float32 and turns into NaN.
+    capped = eigenvalue * tau > 35.0
+    mode = jnp.where(capped, 35.0 * viewing / jnp.where(capped, tau, 1.0) - 1.0, mode)
     z = x * mode
     small = jnp.abs(z) < 1e-3
     zs = jnp.where(small, z, 0.0)

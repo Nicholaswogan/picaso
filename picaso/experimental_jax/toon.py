@@ -1,6 +1,29 @@
 """Layer interface and boundary equations shared by the Toon solvers."""
 
+import jax
 import jax.numpy as jnp
+
+
+@jax.custom_jvp
+def layer_ratio(numerator, denominator):
+    """Return numerator / denominator, or zero where the denominator is not positive.
+
+    Use it for per-layer quotients such as single-scattering albedo, whose denominator is an
+    optical depth that can be tiny (for example in padded tile columns).
+    """
+    positive = denominator > 0.0
+    return jnp.where(positive, numerator / jnp.where(positive, denominator, 1.0), 0.0)
+
+
+@layer_ratio.defjvp
+def _layer_ratio_jvp(primals, tangents):
+    # Write the derivative as (dx - q dy) / y. The default quotient rule forms 1 / y**2, which
+    # overflows float32 for optical depths below about 1e-19 and turns the gradient into NaN.
+    (numerator, denominator), (d_numerator, d_denominator) = primals, tangents
+    quotient = layer_ratio(numerator, denominator)
+    positive = denominator > 0.0
+    tangent = (d_numerator - quotient * d_denominator) / jnp.where(positive, denominator, 1.0)
+    return quotient, jnp.where(positive, tangent, 0.0)
 
 
 def _rows(first, odd, even, last):

@@ -11,7 +11,7 @@ from .geometry import _DISK_NODES, _DISK_WEIGHTS
 from .opacity_kernels import (
     accumulate_gas_tau, interpolate_tile, prepare_column_optics, prepare_scattering_grids, rayleigh_tau,
 )
-from .toon import toon_matrix, toon_rhs
+from .toon import layer_ratio, toon_matrix, toon_rhs
 
 _PLANCK_SCALE = 2.0 * 6.62607004e-27 * 2.99792458e10**2 * 1e20
 _PLANCK_EXPONENT = 6.62607004e-27 * 2.99792458e10 / 1.38064852e-16 * 1e4
@@ -82,8 +82,7 @@ def solve_thermal_tile(wavelength, pressure, temperature, tau, albedo, asymmetry
     log_prefactor = log(_PLANCK_SCALE / _FLUX_UNIT) - 5.0 * jnp.log(wavelength)
     blackbody = jnp.exp(log_prefactor - exponent) / -jnp.expm1(-exponent)
     change = blackbody[1:] - blackbody[:-1]
-    active = tau > 0.0
-    slope = jnp.where(active, change / jnp.where(active, tau, 1.0), 0.0)
+    slope = layer_ratio(change, tau)
     g1 = 2.0 - albedo * (1.0 + asymmetry)
     g2 = albedo * (1.0 - asymmetry)
     g_sum = 2.0 * (1.0 - albedo * asymmetry)
@@ -143,7 +142,7 @@ def thermal_tile(tables, axes, atmosphere, interpolation, wavelength, pressure, 
     max_albedo = 1.0 - max(1e-8, jnp.finfo(gas.dtype).eps / 2)
 
     def solve(tau, scattering, asymmetry):
-        albedo = jnp.clip(scattering / jnp.where(tau > 0.0, tau, 1.0), 0.0, max_albedo)
+        albedo = jnp.clip(layer_ratio(scattering, tau), 0.0, max_albedo)
         return solve_thermal_tile(wavelength, pressure, temperature, tau, albedo, asymmetry,
                                   reflectance, hard_surface)
 
@@ -157,7 +156,7 @@ def thermal_tile(tables, axes, atmosphere, interpolation, wavelength, pressure, 
         scattering = clear_scattering + cloud_scattering
         # Rayleigh has a zero first moment. Weight the cloud moment by its
         # share of scattering so the clear limit is continuous.
-        asymmetry = g0 * (cloud_scattering / jnp.where(scattering > 0.0, scattering, 1.0))
+        asymmetry = g0 * layer_ratio(cloud_scattering, scattering)
         return solve(clear_tau + depth, scattering, asymmetry)
 
     full_flux = cloudy(opd)

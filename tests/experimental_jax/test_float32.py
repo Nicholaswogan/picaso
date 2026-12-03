@@ -154,3 +154,52 @@ def test_float32_optically_thick_transit_has_finite_gradient(opacity_file, atmos
     assert value > (6.3781e8 / 6.957e10)**2
     assert np.isfinite(gradient).all()
     np.testing.assert_allclose(value, expected, atol=1e-9, rtol=0)
+
+
+def test_layer_quotients_have_finite_float32_gradients_for_vanishing_depth():
+    from picaso.experimental_jax.reflected import _positive_mode
+    from picaso.experimental_jax.toon import layer_ratio
+
+    tau = jnp.asarray([1e-30, 1e-20, 0.0, 1e-3, 40.0], dtype=jnp.float32)
+    scattering = jnp.asarray([0.0, 1e-21, 0.0, 5e-4, 10.0], dtype=jnp.float32)
+    # A unit cotangent on each quotient, including the zero-scattering and zero-depth limits.
+    d_scattering, d_tau = jax.grad(lambda s, t: layer_ratio(s, t).sum(), argnums=(0, 1))(scattering, tau)
+    reference = np.where(tau > 0, 1 / np.where(tau > 0, tau.astype(float), 1), 0)
+    np.testing.assert_allclose(d_scattering, reference, rtol=1e-6)
+    np.testing.assert_allclose(d_tau, -reference * np.asarray(layer_ratio(scattering, tau)), rtol=1e-6)
+
+    eigenvalue, viewing = jnp.float32(1.7), jnp.float32(0.8)
+    d_mode = jax.grad(lambda t: _positive_mode(t, eigenvalue, viewing).sum())(tau)
+    assert np.isfinite(d_mode).all()
+    np.testing.assert_allclose(d_mode[:3], 1 / viewing, rtol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["reflected", "thermal"])
+def test_float32_padded_tile_gradients_match_float64(opacity_file, atmosphere, kind):
+    from picaso.experimental_jax import Surface
+
+    # Seven wavelengths in tiles of four leave one padded column. Make the gas opacity negligible
+    # so that column has a vanishing optical depth and no Rayleigh scattering, as in real grids.
+    filename = opacity_file("log10_uint16")
+    with h5py.File(filename, "r+") as file:
+        for name in ("molecular/CO2", "continuum/N2-N2", "continuum/N2-xs"):
+            file[name].attrs.update(y_min=-60.0, y_max=-58.0)
+    args = (filename, ["N2", "CO2"], [28.0, 44.0])
+    profile, planet = Atmosphere(*atmosphere), Planet(1.2, 1.6)
+
+    def gradient(precision):
+        model = Radtran(*args, precision=precision, tile_size=4)
+        dtype = jnp.dtype(precision)
+        cast = lambda x: jnp.asarray(x, dtype=dtype)
+
+        def total(temperature, mixing):
+            inputs = Atmosphere(cast(profile.pressures), temperature, mixing), planet
+            if kind == "reflected":
+                return model.reflected_spectrum(*inputs, surface=Surface(True, 0.25)).albedo.sum()
+            return model.thermal_spectrum(*inputs).flux.sum()
+
+        return jax.jit(jax.grad(total, argnums=(0, 1)))(cast(profile.temperatures), cast(profile.mixing_ratios))
+
+    for approx, reference in zip(gradient("float32"), gradient("float64")):
+        assert np.isfinite(approx).all()
+        np.testing.assert_allclose(approx, reference, rtol=1e-3, atol=1e-5 * np.abs(reference).max())
