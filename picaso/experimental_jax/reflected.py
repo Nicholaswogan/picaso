@@ -334,6 +334,9 @@ def reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding
     rayleigh = rayleigh_tau(tables, atmosphere, start, width, mask)
     gas = accumulate_gas_tau(jnp.zeros_like(rayleigh), tables, axes, atmosphere, interpolate,
                              start, width, encoding, opacity_unroll, mask)
+    # Finish the opacity tile before the solve. Otherwise XLA can split the
+    # species sum into one pass over the tile per species.
+    gas, rayleigh = lax.optimization_barrier((gas, rayleigh))
     reflectance = interpolate_tile(*surface, spectral_start, width)
 
     def solve(depth, albedo, asymmetry):
