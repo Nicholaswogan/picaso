@@ -104,8 +104,8 @@ def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperatur
 
 
 @partial(jax.jit, static_argnames=("source", "species", "tile_size", "opacity_unroll"))
-def differentiable_streamed_spectrum(source, species, axes, species_mu, wavelength, inputs,
-                                     tile_size, encoding, opacity_unroll, mask, cloud):
+def streamed_spectrum(source, species, axes, species_mu, wavelength, inputs,
+                      tile_size, encoding, opacity_unroll, mask, cloud):
     """Read fixed-shape opacity tiles from a read-only file inside the JAX loop."""
     atmosphere, geometry, interpolation = prepare_spectrum(axes, species_mu, *inputs)
     wavelengths = jnp.pad(wavelength, (0, -wavelength.size % tile_size), constant_values=jnp.inf)

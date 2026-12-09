@@ -127,13 +127,13 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
   likelihood should compose directly with the spectrum call. Pass resident table
   arrays as explicit operands to compiled code so large tables can be reused
   across calls.
-- In streamed mode, keep HDF5 reads and cache management in the host driver.
-  Each tile kernel is differentiable. Design and test a bounded-memory
-  derivative for the full streamed spectrum before promising specific JAX
-  transforms on that entry point. Evaluate a tilewise backward pass that
-  rereads or recomputes per-tile state, and document the supported transforms
-  and I/O tradeoffs. Define the gradient contract at interpolation knots,
-  clipping boundaries, and correlated-k sorting ties as those paths land.
+- In streamed mode, keep HDF5 reads on the host. Streamed transmission
+  supports JAX transforms by default with fixed-shape tile reads and tilewise
+  rereading in reverse mode. Extend that design to thermal and reflected
+  light and verify bounded working memory before promising transforms on
+  those entry points. Document the supported transforms and I/O tradeoffs.
+  Define the gradient contract at interpolation knots, clipping boundaries,
+  and correlated-k sorting ties as those paths land.
 
 ### Opacity access, tiling, and precision
 

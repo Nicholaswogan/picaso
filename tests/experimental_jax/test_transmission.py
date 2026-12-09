@@ -197,22 +197,15 @@ def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeyp
     streamed = Radtran(*args, opacity_mode="streamed")
     assert resident._tables.molecular.dtype == resident._tables.continuum.dtype == dtype
     pressure, temperature, mixing = atmosphere
-    # All layers lie beyond the upper temperature grid edge.
+    # Preserve both brackets even when one has zero weight.
     hot = np.full_like(temperature, 400.0)
     np.testing.assert_allclose(_spectrum(streamed, pressure, hot, mixing, tile_size=3),
                                _spectrum(resident, pressure, hot, mixing, tile_size=3), rtol=2e-13)
     assert reads == [
-        ((2, 5, 8), 0, 3), ((1,), 0, 3),
-        ((2, 5, 8), 3, 3), ((1,), 3, 3),
-        ((2, 5, 8), 6, 1), ((1,), 6, 1),
+        ((1, 2, 4, 5, 7, 8), 0, 3), ((0, 1), 0, 3),
+        ((1, 2, 4, 5, 7, 8), 3, 3), ((0, 1), 3, 3),
+        ((1, 2, 4, 5, 7, 8), 6, 1), ((0, 1), 6, 1),
     ]
-
-
-def test_streamed_spectrum_reports_transform_boundary(opacity_file, atmosphere):
-    model = Radtran(opacity_file(), ["N2", "CO2"], [28., 44.], opacity_mode="streamed")
-    pressure, temperature, mixing = atmosphere
-    with pytest.raises(TypeError, match="host HDF5 I/O"):
-        jax.jit(lambda t: _spectrum(model, pressure, t, mixing))(temperature)
 
 
 @pytest.mark.parametrize("storage, precision", [("log10_uint16", "float32"), ("log10_float32", "float64")])
@@ -230,18 +223,18 @@ def test_streamed_autodiff_matches_resident(opacity_file, atmosphere, storage, p
     depth = np.broadcast_to([0.02, 0.1], (layer_pressure.size, cloud_grid.size))
     theta = jnp.zeros(4, dtype=precision)
 
-    def spectrum(model, theta, streamed_autodiff=False):
+    def spectrum(model, theta):
         warming, abundance, radius, cloud_scale = theta
         fraction = mixing[1] * jnp.exp(abundance)
         profile = Atmosphere(pressure, temperature + warming, jnp.stack((1 - fraction, fraction)))
         clouds = Clouds(cloud_grid, layer_pressure, depth * jnp.exp(cloud_scale), hole_fraction=0.3)
         return model.transmission_spectrum(
             profile, Planet(1.1 + radius, 1.2), star=Star(0.95), clouds=clouds,
-            tile_size=2, exclude_mol={"CO2": "rayleigh"}, streamed_autodiff=streamed_autodiff,
+            tile_size=2, exclude_mol={"CO2": "rayleigh"},
         ).transit_depth
 
     resident_spectrum = lambda p: spectrum(resident, p)
-    streamed_spectrum = lambda p: spectrum(streamed, p, streamed_autodiff=True)
+    streamed_spectrum = lambda p: spectrum(streamed, p)
     rtol = 3e-5 if precision == "float32" else 2e-12
     atol = 1e-14 if precision == "float32" else 1e-18
     expected = resident_spectrum(theta)
@@ -274,18 +267,52 @@ def test_streamed_autodiff_reads_distinct_brackets_at_a_knot(opacity_file, atmos
 
     monkeypatch.setattr(streamed._source, "read_packed", record)
 
-    def objective(model, temperature, streamed_autodiff=False):
+    def objective(model, temperature):
         depth = _spectrum(model, pressure, jnp.full(pressure.shape, temperature), mixing,
-                          tile_size=3, streamed_autodiff=streamed_autodiff)
+                          tile_size=3)
         return jnp.sum((depth * 1e6)**2)
 
     temperatures = jnp.array([230., 275.])
-    transformed = jax.jit(jax.vmap(jax.value_and_grad(lambda t: objective(streamed, t, True))))
+    transformed = jax.jit(jax.vmap(jax.value_and_grad(lambda t: objective(streamed, t))))
     expected = jax.vmap(jax.value_and_grad(lambda t: objective(resident, t)))(temperatures)
     np.testing.assert_allclose(transformed(temperatures), expected, rtol=2e-12)
     # At 275 K the right-hand bracket contributes to the derivative despite zero forward weight.
     assert reads == {(start, rows, (0, 1)) for start in (0, 3, 6)
                      for rows in ((0, 1, 3, 4, 6, 7), (1, 2, 4, 5, 7, 8))}
+
+
+def test_streamed_transforms_reuse_compilation_across_row_counts(opacity_file, atmosphere, monkeypatch, caplog):
+    model = Radtran(opacity_file("log10_uint16"), ["N2", "CO2"], opacity_mode="streamed")
+    pressure, _, mixing = atmosphere
+    row_counts = set()
+    read = model._source.read_packed
+
+    def record(file, start, out, rows):
+        row_counts.add(len(rows[0]))
+        return read(file, start, out, rows)
+
+    monkeypatch.setattr(model._source, "read_packed", record)
+    profiles = tuple(map(jnp.asarray, (np.full(pressure.shape, 230.), [180., 220., 275., 330., 370.])))
+
+    def spectrum(temperature):
+        return _spectrum(model, pressure, temperature, mixing, tile_size=3)
+
+    operations = (spectrum, jax.jit(jax.jacfwd(spectrum)),
+                  jax.jit(jax.grad(lambda t: jnp.sum(spectrum(t)**2))))
+    for operation in operations:
+        row_counts.clear()
+        caplog.clear()
+        with jax.log_compiles(True):
+            first = jax.block_until_ready(operation(profiles[0]))
+        assert any(message.startswith("Compiling ") for message in caplog.messages)
+        first_counts = row_counts.copy()
+        row_counts.clear()
+        caplog.clear()
+        with jax.log_compiles(True):
+            second = jax.block_until_ready(operation(profiles[1]))
+        assert first_counts and row_counts and first_counts != row_counts
+        assert not [message for message in caplog.messages if message.startswith("Compiling ")]
+        assert np.isfinite(first).all() and np.isfinite(second).all()
 
 
 @pytest.mark.parametrize("chunk, streamed_width", [(None, 5), (3, 3), ((3, 4), 5), ((3, None), 5)])
@@ -316,7 +343,7 @@ def test_recommended_cpu_tile_width_on_a_large_grid(opacity_file, chunk, streame
     ({"cpu_opacity_unroll": "full"}, 3),
 ])
 def test_cpu_opacity_unroll(opacity_file, atmosphere, mode, options, expected, monkeypatch):
-    import picaso.experimental_jax as package
+    from picaso.experimental_jax import transmission
 
     filename = opacity_file()
     with h5py.File(filename, "r+") as file:
@@ -327,13 +354,13 @@ def test_cpu_opacity_unroll(opacity_file, atmosphere, mode, options, expected, m
         return
 
     used = []
-    tile = package.transit_tile
+    tile = transmission.transit_tile
 
-    def record_unroll(*args, opacity_unroll, **kwargs):
+    def record_unroll(tables, axes, prepared, start, width, encoding, opacity_unroll, *args):
         used.append(opacity_unroll)
-        return tile(*args, opacity_unroll=opacity_unroll, **kwargs)
+        return tile(tables, axes, prepared, start, width, encoding, opacity_unroll, *args)
 
-    monkeypatch.setattr(package, "transit_tile", record_unroll)
+    monkeypatch.setattr(transmission, "transit_tile", record_unroll)
     _spectrum(model, *atmosphere, tile_size=3, exclude_mol=dict.fromkeys(model.species, "rayleigh"))
     assert used and set(used) == {expected}
 
