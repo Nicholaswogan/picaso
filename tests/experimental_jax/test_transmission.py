@@ -215,6 +215,51 @@ def test_streamed_spectrum_reports_transform_boundary(opacity_file, atmosphere):
         jax.jit(lambda t: _spectrum(model, pressure, t, mixing))(temperature)
 
 
+@pytest.mark.parametrize("storage, precision", [("log10_uint16", "float32"), ("log10_float32", "float64")])
+def test_streamed_autodiff_matches_resident(opacity_file, atmosphere, storage, precision):
+    from picaso.experimental_jax import Clouds
+
+    filename = opacity_file(storage)
+    args = filename, ["N2", "CO2"]
+    options = dict(wavelength_range=(0.75, 1.75), precision=precision)
+    resident = Radtran(*args, **options)
+    streamed = Radtran(*args, **options, opacity_mode="streamed")
+    pressure, temperature, mixing = atmosphere
+    cloud_grid = np.array([0.75, 1.5])
+    layer_pressure = np.sqrt(pressure[:-1] * pressure[1:])
+    depth = np.broadcast_to([0.02, 0.1], (layer_pressure.size, cloud_grid.size))
+    theta = jnp.zeros(4, dtype=precision)
+
+    def spectrum(model, theta, streamed_autodiff=False):
+        warming, abundance, radius, cloud_scale = theta
+        fraction = mixing[1] * jnp.exp(abundance)
+        profile = Atmosphere(pressure, temperature + warming, jnp.stack((1 - fraction, fraction)))
+        clouds = Clouds(cloud_grid, layer_pressure, depth * jnp.exp(cloud_scale), hole_fraction=0.3)
+        return model.transmission_spectrum(
+            profile, Planet(1.1 + radius, 1.2), star=Star(0.95), clouds=clouds,
+            tile_size=2, exclude_mol={"CO2": "rayleigh"}, streamed_autodiff=streamed_autodiff,
+        ).transit_depth
+
+    resident_spectrum = lambda p: spectrum(resident, p)
+    streamed_spectrum = lambda p: spectrum(streamed, p, streamed_autodiff=True)
+    rtol = 3e-5 if precision == "float32" else 2e-12
+    atol = 1e-14 if precision == "float32" else 1e-18
+    expected = resident_spectrum(theta)
+    assert expected.shape == (5,)
+    np.testing.assert_allclose(spectrum(streamed, theta), expected, rtol=rtol)
+    np.testing.assert_allclose(jax.jit(streamed_spectrum)(theta), expected, rtol=rtol)
+    np.testing.assert_allclose(jax.jit(jax.jacfwd(streamed_spectrum))(theta),
+                               jax.jacfwd(resident_spectrum)(theta), rtol=rtol, atol=atol)
+
+    weights = jnp.linspace(1.0, 2.0, expected.size, dtype=precision)
+    loss = lambda predict, p: jnp.sum((weights * predict(p) * 1e6)**2)
+    actual = jax.jit(jax.grad(lambda p: loss(streamed_spectrum, p)))(theta)
+    expected_grad = jax.grad(lambda p: loss(resident_spectrum, p))(theta)
+    assert np.isfinite(actual).all()
+    assert np.all(np.asarray(expected_grad) != 0)
+    np.testing.assert_allclose(actual, expected_grad, rtol=rtol, atol=atol)
+
+
 @pytest.mark.parametrize("chunk, streamed_width", [(None, 5), (3, 3), ((3, 4), 5), ((3, None), 5)])
 def test_recommended_cpu_tiles(opacity_file, atmosphere, chunk, streamed_width):
     args = (opacity_file("log10_uint16", wavelength_chunk=chunk), ["N2", "CO2"], [28., 44.])

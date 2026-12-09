@@ -17,7 +17,7 @@ from .opacity_kernels import OpacityTile, prepare_column_optics, prepare_scatter
 from .rayleigh import cross_sections
 from .reflected import ReflectedSettings, reflected_tile, resident_reflected
 from .thermal import resident_thermal, thermal_tile
-from .transmission import prepare_spectrum, resident_spectrum, transit_tile
+from .transmission import differentiable_streamed_spectrum, prepare_spectrum, resident_spectrum, transit_tile
 
 _M_EARTH_CGS = 5.972167867791379e27
 _R_SUN_CGS = 6.957e10
@@ -375,7 +375,7 @@ class Radtran:
 
     def transmission_spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star,
                               clouds: Optional[Clouds] = None, exclude_mol=None,
-                              tile_size="recommended") -> TransmissionSpectrum:
+                              tile_size="recommended", streamed_autodiff=False) -> TransmissionSpectrum:
         """Compute a transmission spectrum for one atmosphere.
 
         Parameters
@@ -409,6 +409,13 @@ class Radtran:
             A continuum pair is omitted if either partner is excluded
             from continuum. Mixing ratios and hydrostatics still use the
             full atmosphere. The default is None.
+        streamed_autodiff : bool, optional
+            Enable the experimental differentiable CPU streaming path. The
+            default is False. In streamed mode, this opt-in reads all
+            pressure and temperature rows for each wavelength tile from a
+            fixed, read-only opacity file. The backward pass can reread
+            tiles to bound working memory. Keep this argument static when
+            using JAX transformations. Resident mode ignores it.
 
         Returns
         -------
@@ -418,7 +425,7 @@ class Radtran:
         Raises
         ------
         TypeError
-            If the inputs are of the wrong types or streamed mode is called
+            If the inputs are of the wrong types or eager streaming is called
             with traced inputs.
         ValueError
             If the pressure, temperature, or mixing-ratio shapes are invalid
@@ -432,10 +439,12 @@ class Radtran:
         scalar objective derived from the spectrum. The reference pressure
         selects a discrete grid level, so its derivative is zero within
         a grid cell. Profiles without a finite hydrostatic solution return
-        NaN transit depths. Streamed mode uses host file I/O and requires
-        an eager call. When using JAX transformations, capture exclusions
-        in the function being transformed. Under JAX transformations, cloud
-        inputs must already satisfy their documented grid and value constraints.
+        NaN transit depths. Streamed mode uses host file I/O. The default
+        packed-row path requires an eager call. Set ``streamed_autodiff=True``
+        to use forward- or reverse-mode differentiation with streamed
+        opacities. When using JAX transformations, capture exclusions in the
+        function being transformed. Cloud inputs must already satisfy their
+        documented grid and value constraints.
         """
         tile_size = self._resolve_tile_size(tile_size)
         if not isinstance(star, Star):
@@ -450,6 +459,11 @@ class Radtran:
             depth = resident_spectrum(self._tables, self._axes, self._species_mu,
                                       self.wavelength, *inputs, tile_size, self._encoding,
                                       self._opacity_unroll, mask, cloud)
+        elif streamed_autodiff:
+            depth = differentiable_streamed_spectrum(
+                self._source, self.species, self._axes, self._species_mu, self.wavelength,
+                inputs, tile_size, self._encoding, self._opacity_unroll, mask, cloud,
+            )
         else:
             depth = self._streamed_spectrum(inputs, mask, cloud, tile_size)
         return TransmissionSpectrum(self.wavelength, depth)

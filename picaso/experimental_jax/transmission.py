@@ -5,11 +5,14 @@ from functools import partial
 import jax
 from jax import lax
 import jax.numpy as jnp
+import numpy as np
 
 from .atmosphere import _AMU, _R_EARTH_CGS, prepare_atmosphere
 from .opacity_kernels import (
-    accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_interpolation, rayleigh_tau, spectral_brackets,
+    OpacityTile, accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_interpolation,
+    rayleigh_tau, spectral_brackets,
 )
+from .rayleigh import cross_sections
 
 
 def prepare_geometry(atmosphere, star_radius):
@@ -92,3 +95,45 @@ def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperatur
                             cloud_opacity, start)
 
     return map_wavelength_tiles(compute, wavelength.size, tile_size)
+
+
+@partial(jax.jit, static_argnames=("source", "species", "tile_size", "opacity_unroll"))
+def differentiable_streamed_spectrum(source, species, axes, species_mu, wavelength, inputs,
+                                     tile_size, encoding, opacity_unroll, mask, cloud):
+    """Read fixed-shape opacity tiles from a read-only file inside the JAX loop."""
+    prepared = prepare_spectrum(axes, species_mu, *inputs)
+    wavelengths = jnp.pad(wavelength, (0, -wavelength.size % tile_size), constant_values=jnp.inf)
+    starts = jnp.arange(wavelengths.size // tile_size) * tile_size
+    cloud_opacity = None
+    if cloud is not None:
+        grid, opd, patch = cloud
+        cloud_opacity = opd, spectral_brackets(grid, wavelength, tile_size), patch
+
+    dtype = np.dtype(wavelength.dtype)
+    layout = source.allocate(tile_size)
+    result_spec = jax.tree_util.tree_map(
+        lambda table: jax.ShapeDtypeStruct(table.shape, dtype if table.dtype.kind == "f" else table.dtype),
+        layout,
+    )
+
+    def read_tile(start):
+        # Only the integer tile offset crosses the callback boundary. Neither
+        # opacity interpolation weights nor any other physical inputs do.
+        tables = source.allocate(tile_size)
+        with source.open() as file:
+            source.read(file, int(start), tables)
+        return jax.tree_util.tree_map(
+            lambda table, spec: table.astype(spec.dtype, copy=False), tables, result_spec,
+        )
+
+    @jax.checkpoint
+    def compute(start):
+        # Including the read in the checkpoint lets the backward pass reread
+        # each tile instead of retaining the opacity arrays from the forward pass.
+        gas = jax.pure_callback(read_tile, result_spec, start)
+        wave = lax.dynamic_slice_in_dim(wavelengths, start, tile_size)
+        tables = OpacityTile(*gas, cross_sections(wave, species))
+        return transit_tile(tables, axes, prepared, 0, tile_size, encoding,
+                            opacity_unroll, mask, cloud_opacity, start)
+
+    return lax.map(compute, starts).reshape(-1)[:wavelength.size]
