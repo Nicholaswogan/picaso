@@ -1,6 +1,7 @@
 """Tiled JAX transmission geometry and radiative transfer."""
 
 from functools import partial
+from inspect import signature
 
 import jax
 from jax import lax
@@ -13,6 +14,11 @@ from .opacity_kernels import (
     rayleigh_tau, spectral_brackets,
 )
 from .rayleigh import cross_sections
+
+# JAX 0.4.26 used sequential batching by default for pure callbacks.
+_CALLBACK_BATCHING = (
+    {"vmap_method": "sequential"} if "vmap_method" in signature(jax.pure_callback).parameters else {}
+)
 
 
 def prepare_geometry(atmosphere, star_radius):
@@ -101,7 +107,7 @@ def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperatur
 def differentiable_streamed_spectrum(source, species, axes, species_mu, wavelength, inputs,
                                      tile_size, encoding, opacity_unroll, mask, cloud):
     """Read fixed-shape opacity tiles from a read-only file inside the JAX loop."""
-    prepared = prepare_spectrum(axes, species_mu, *inputs)
+    atmosphere, geometry, interpolation = prepare_spectrum(axes, species_mu, *inputs)
     wavelengths = jnp.pad(wavelength, (0, -wavelength.size % tile_size), constant_values=jnp.inf)
     starts = jnp.arange(wavelengths.size // tile_size) * tile_size
     cloud_opacity = None
@@ -109,19 +115,37 @@ def differentiable_streamed_spectrum(source, species, axes, species_mu, waveleng
         grid, opd, patch = cloud
         cloud_opacity = opd, spectral_brackets(grid, wavelength, tile_size), patch
 
+    row_counts = (axes.pressure_log10.size * axes.temperature.size, axes.continuum_temperature.size)
+    selected, packed = [], []
+    for interp, row_count in zip(interpolation, row_counts):
+        if interp is None:
+            selected.append(jnp.empty(0, dtype=jnp.int32))
+            packed.append(None)
+        else:
+            rows, *weights = interp
+            # Preserve both brackets even at zero or unit weight. A bracket
+            # absent from the forward value can still affect its derivative.
+            rows = rows.astype(jnp.int32)
+            indices, inverse = jnp.unique(
+                rows, return_inverse=True, size=min(rows.size, row_count), fill_value=-1,
+            )
+            selected.append(indices)
+            packed.append((inverse.reshape(rows.shape), *weights))
+    prepared = atmosphere, geometry, tuple(packed)
     dtype = np.dtype(wavelength.dtype)
-    layout = source.allocate(tile_size)
+    layout = source.allocate_packed(tile_size, selected)
     result_spec = jax.tree_util.tree_map(
         lambda table: jax.ShapeDtypeStruct(table.shape, dtype if table.dtype.kind == "f" else table.dtype),
         layout,
     )
 
-    def read_tile(start):
-        # Only the integer tile offset crosses the callback boundary. Neither
-        # opacity interpolation weights nor any other physical inputs do.
-        tables = source.allocate(tile_size)
+    def read_tile(start, *rows):
+        # Only integer offsets and row IDs cross the callback boundary.
+        rows = tuple(np.asarray(row) for row in rows)
+        tables = source.allocate_packed(tile_size, rows)
+        used = tuple(row[row >= 0] for row in rows)
         with source.open() as file:
-            source.read(file, int(start), tables)
+            source.read_packed(file, int(start), tables, used)
         return jax.tree_util.tree_map(
             lambda table, spec: table.astype(spec.dtype, copy=False), tables, result_spec,
         )
@@ -130,7 +154,7 @@ def differentiable_streamed_spectrum(source, species, axes, species_mu, waveleng
     def compute(start):
         # Including the read in the checkpoint lets the backward pass reread
         # each tile instead of retaining the opacity arrays from the forward pass.
-        gas = jax.pure_callback(read_tile, result_spec, start)
+        gas = jax.pure_callback(read_tile, result_spec, start, *selected, **_CALLBACK_BATCHING)
         wave = lax.dynamic_slice_in_dim(wavelengths, start, tile_size)
         tables = OpacityTile(*gas, cross_sections(wave, species))
         return transit_tile(tables, axes, prepared, 0, tile_size, encoding,

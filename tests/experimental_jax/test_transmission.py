@@ -260,6 +260,34 @@ def test_streamed_autodiff_matches_resident(opacity_file, atmosphere, storage, p
     np.testing.assert_allclose(actual, expected_grad, rtol=rtol, atol=atol)
 
 
+def test_streamed_autodiff_reads_distinct_brackets_at_a_knot(opacity_file, atmosphere, monkeypatch):
+    args = opacity_file("log10_uint16"), ["N2", "CO2"]
+    streamed = Radtran(*args, opacity_mode="streamed")
+    resident = Radtran(*args)
+    pressure, _, mixing = atmosphere
+    reads = set()
+    read = streamed._source.read_packed
+
+    def record(file, start, out, rows):
+        reads.add((start, tuple(rows[0]), tuple(rows[1])))
+        return read(file, start, out, rows)
+
+    monkeypatch.setattr(streamed._source, "read_packed", record)
+
+    def objective(model, temperature, streamed_autodiff=False):
+        depth = _spectrum(model, pressure, jnp.full(pressure.shape, temperature), mixing,
+                          tile_size=3, streamed_autodiff=streamed_autodiff)
+        return jnp.sum((depth * 1e6)**2)
+
+    temperatures = jnp.array([230., 275.])
+    transformed = jax.jit(jax.vmap(jax.value_and_grad(lambda t: objective(streamed, t, True))))
+    expected = jax.vmap(jax.value_and_grad(lambda t: objective(resident, t)))(temperatures)
+    np.testing.assert_allclose(transformed(temperatures), expected, rtol=2e-12)
+    # At 275 K the right-hand bracket contributes to the derivative despite zero forward weight.
+    assert reads == {(start, rows, (0, 1)) for start in (0, 3, 6)
+                     for rows in ((0, 1, 3, 4, 6, 7), (1, 2, 4, 5, 7, 8))}
+
+
 @pytest.mark.parametrize("chunk, streamed_width", [(None, 5), (3, 3), ((3, 4), 5), ((3, None), 5)])
 def test_recommended_cpu_tiles(opacity_file, atmosphere, chunk, streamed_width):
     args = (opacity_file("log10_uint16", wavelength_chunk=chunk), ["N2", "CO2"], [28., 44.])

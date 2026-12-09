@@ -411,9 +411,9 @@ class Radtran:
             full atmosphere. The default is None.
         streamed_autodiff : bool, optional
             Enable the experimental differentiable CPU streaming path. The
-            default is False. In streamed mode, this opt-in reads all
-            pressure and temperature rows for each wavelength tile from a
-            fixed, read-only opacity file. The backward pass can reread
+            default is False. In streamed mode, this opt-in reads the
+            pressure and temperature bracket rows for each wavelength tile
+            from a fixed, read-only opacity file. The backward pass can reread
             tiles to bound working memory. Keep this argument static when
             using JAX transformations. Resident mode ignores it.
 
