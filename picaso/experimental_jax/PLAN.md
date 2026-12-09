@@ -52,6 +52,13 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
   on the RT mode and structural options at trace time. Keep temperatures,
   abundances, and other physical inputs as arrays so they can vary across
   a batch and remain differentiable.
+- Reuse compiled kernels as atmospheric parameter values change. For a
+  fixed model configuration, input shapes, and dtypes, varying temperatures,
+  abundances, and other numeric inputs must not trigger recompilation in
+  resident or streamed mode. In particular, crossing opacity grid boundaries
+  or changing the number of selected opacity rows must not change a compiled
+  buffer shape. Use fixed shapes even when value-dependent sizing would make
+  individual calls faster. Verify reuse across changing row selections.
 - Keep the column calculation independent of disk integration. Pass viewing
   and illumination geometry to the solver so a future 3D calculation can
   batch distinct atmospheric columns and combine their intensities over the
