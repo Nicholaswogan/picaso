@@ -18,13 +18,13 @@ def clouds(atmosphere):
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 def test_clouds_interpolate_on_partial_tiles(opacity_file, atmosphere, clouds, mode, precision):
-    model = Radtran(opacity_file("log10_uint16"), ["N2", "CO2"], tile_size=2,
+    model = Radtran(opacity_file("log10_uint16"), ["N2", "CO2"],
                     wavelength_range=(0.75, 1.75), opacity_mode=mode, precision=precision)
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1.0, 1.0), Star(1.0)
 
     def depth(cloud=None):
-        return model.transmission_spectrum(profile, planet, star=star, clouds=cloud)[1]
+        return model.transmission_spectrum(profile, planet, star=star, clouds=cloud, tile_size=2)[1]
 
     wavelength = np.asarray(model.wavelength)
     interpolated = np.stack([np.interp(wavelength, clouds.wavelength, row) for row in clouds.opd])
@@ -42,13 +42,13 @@ def test_clouds_interpolate_on_partial_tiles(opacity_file, atmosphere, clouds, m
 
 
 def test_clouds_batch_and_gradients(opacity_file, atmosphere, clouds):
-    model = Radtran(opacity_file(), ["N2", "CO2"], tile_size=3)
+    model = Radtran(opacity_file(), ["N2", "CO2"])
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1.0, 1.0), Star(1.0)
 
     def depth(temperature, cloud):
         return model.transmission_spectrum(profile._replace(temperatures=temperature), planet,
-                              star=star, clouds=cloud)[1]
+                              star=star, clouds=cloud, tile_size=3)[1]
 
     temperatures = jnp.stack([profile.temperatures, profile.temperatures + 10])
     layers = jnp.stack([clouds.pressure, clouds.pressure])
@@ -74,11 +74,11 @@ def test_clouds_batch_and_gradients(opacity_file, atmosphere, clouds):
 
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 def test_patchy_clouds_mix_column_depths(opacity_file, atmosphere, clouds, mode):
-    model = Radtran(opacity_file("log10_uint16"), ["N2", "CO2"], tile_size=3, opacity_mode=mode)
+    model = Radtran(opacity_file("log10_uint16"), ["N2", "CO2"], opacity_mode=mode)
     profile = Atmosphere(*atmosphere)
 
     def depth(cloud=None):
-        return model.transmission_spectrum(profile, Planet(1.0, 1.0), star=Star(1.0), clouds=cloud)[1]
+        return model.transmission_spectrum(profile, Planet(1.0, 1.0), star=Star(1.0), clouds=cloud, tile_size=3)[1]
 
     clear, cloudy = depth(), depth(clouds)
     thin = depth(clouds._replace(opd=0.2 * clouds.opd))
@@ -93,12 +93,12 @@ def test_patchy_clouds_mix_column_depths(opacity_file, atmosphere, clouds, mode)
 
 
 def test_patchy_cloud_parameters_batch_and_differentiate(opacity_file, atmosphere, clouds):
-    model = Radtran(opacity_file(), ["N2", "CO2"], tile_size=3)
+    model = Radtran(opacity_file(), ["N2", "CO2"])
     profile = Atmosphere(*atmosphere)
 
     def depth(fraction, scale):
         cloud = clouds._replace(hole_fraction=fraction, hole_opacity_scale=scale)
-        return model.transmission_spectrum(profile, Planet(1.0, 1.0), star=Star(1.0), clouds=cloud)[1]
+        return model.transmission_spectrum(profile, Planet(1.0, 1.0), star=Star(1.0), clouds=cloud, tile_size=3)[1]
 
     fractions, scales = jnp.array([0.2, 0.7]), jnp.array([0.25, 0.55])
     actual = jax.jit(jax.vmap(depth))(fractions, scales)

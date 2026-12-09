@@ -36,14 +36,13 @@ def test_rayleigh_species_match_legacy(dtype, rtol):
 
 def test_rayleigh_only_streaming_matches_resident(opacity_file, atmosphere):
     args = opacity_file(empty=True), ["N2", "CO2"], [28., 44.]
-    resident = Radtran(*args, tile_size=3)
-    streamed = Radtran(*args, tile_size=3, opacity_mode="streamed")
-    disabled = Radtran(*args, tile_size=3, include_rayleigh=False)
+    resident = Radtran(*args)
+    streamed = Radtran(*args, opacity_mode="streamed")
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1., 1.), Star(1.)
-    _, expected = resident.transmission_spectrum(profile, planet, star=star)
-    _, actual = streamed.transmission_spectrum(profile, planet, star=star)
-    _, clear = disabled.transmission_spectrum(profile, planet, star=star)
+    _, expected = resident.transmission_spectrum(profile, planet, star=star, tile_size=3)
+    _, actual = streamed.transmission_spectrum(profile, planet, star=star, tile_size=3)
+    _, clear = resident.transmission_spectrum(profile, planet, star=star, tile_size=3, exclude_mol=dict.fromkeys(resident.species, "rayleigh"))
 
     assert np.all(actual > clear)
     assert np.all(np.diff(actual) < 0)

@@ -8,7 +8,7 @@ import jax.numpy as jnp
 
 from .atmosphere import _AMU, _R_EARTH_CGS, prepare_atmosphere
 from .opacity_kernels import (
-    accumulate_gas_tau, interpolate_tile, prepare_interpolation, rayleigh_tau, spectral_brackets,
+    accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_interpolation, rayleigh_tau, spectral_brackets,
 )
 
 
@@ -81,16 +81,14 @@ def resident_spectrum(tables, axes, species_mu, wavelength, pressure, temperatur
                       opacity_unroll=1, mask=None, cloud=None):
     prepared = prepare_spectrum(axes, species_mu, pressure, temperature, mixing,
                                 radius, mass, star_radius, reference)
-    starts = jnp.arange(tables.rayleigh.shape[-1] // tile_size) * tile_size
     cloud_opacity = None
     if cloud is not None:
         grid, opd, patch = cloud
         cloud_opacity = opd, spectral_brackets(grid, wavelength, tile_size), patch
 
-    @jax.checkpoint
-    def compute(start):
-        return transit_tile(tables, axes, prepared, start, tile_size, encoding, opacity_unroll, mask,
+    @partial(jax.checkpoint, static_argnums=(1,))
+    def compute(start, width):
+        return transit_tile(tables, axes, prepared, start, width, encoding, opacity_unroll, mask,
                             cloud_opacity, start)
 
-    tiled = lax.map(compute, starts)
-    return tiled.reshape(-1)[:wavelength.size]
+    return map_wavelength_tiles(compute, wavelength.size, tile_size)

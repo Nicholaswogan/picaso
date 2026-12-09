@@ -19,6 +19,16 @@ class OpacityTile(NamedTuple):
     rayleigh: jax.Array
 
 
+def map_wavelength_tiles(compute, wavelength_count, tile_size):
+    """Map full-width resident tiles and evaluate an unpadded tail if needed."""
+    full_tiles, tail = divmod(wavelength_count, tile_size)
+    starts = jnp.arange(full_tiles) * tile_size
+    spectrum = lax.map(lambda start: compute(start, tile_size), starts).reshape(-1)
+    if tail:
+        spectrum = jnp.concatenate((spectrum, compute(full_tiles * tile_size, tail)))
+    return spectrum
+
+
 def _bracket(grid, values):
     if grid.size == 1:
         index = jnp.zeros(values.shape, dtype=jnp.int32)

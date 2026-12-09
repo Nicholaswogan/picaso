@@ -12,7 +12,8 @@ from jax.typing import ArrayLike
 
 from .geometry import reflected_geometry
 from .opacity_kernels import (
-    accumulate_gas_tau, interpolate_tile, prepare_column_optics, prepare_scattering_grids, rayleigh_tau,
+    accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_column_optics,
+    prepare_scattering_grids, rayleigh_tau,
 )
 from .toon import layer_ratio, toon_matrix, toon_rhs
 
@@ -362,11 +363,10 @@ def resident_reflected(tables, axes, species_mu, wavelength, inputs, tile_size, 
     atmosphere, interpolate = prepare_column_optics(axes, species_mu, *inputs)
     cloud, surface = prepare_scattering_grids(cloud, surface, wavelength, tile_size)
     geometry = reflected_geometry(phase, wavelength.dtype)
-    starts = jnp.arange(tables.rayleigh.shape[-1] // tile_size) * tile_size
 
-    @jax.checkpoint
-    def compute(start):
-        return reflected_tile(tables, axes, atmosphere, interpolate, start, tile_size, encoding,
+    @partial(jax.checkpoint, static_argnums=(1,))
+    def compute(start, width):
+        return reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding,
                               opacity_unroll, mask, cloud, surface, geometry, settings, start)
 
-    return lax.map(compute, starts).reshape(-1)[:wavelength.size]
+    return map_wavelength_tiles(compute, wavelength.size, tile_size)

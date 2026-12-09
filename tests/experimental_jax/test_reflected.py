@@ -119,11 +119,13 @@ def test_isotropic_diffuse_phase_function(optical_inputs):
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_reflected_transparent_lambert_surface_and_ratio(opacity_file, atmosphere, mode, precision):
-    rt = Radtran(opacity_file(empty=True), ["N2", "CO2"], opacity_mode=mode,
-                 include_rayleigh=False, tile_size=3, precision=precision)
+    rt = Radtran(opacity_file(empty=True), ["N2", "CO2"], opacity_mode=mode, precision=precision)
     planet = Planet(1.1, 1.2)
     surface = Surface(True, [0.1, 0.6], [0.6, 1.7])
-    result = rt.reflected_spectrum(Atmosphere(*atmosphere), planet, surface=surface, orbital_distance=0.8)
+    exclude = dict.fromkeys(rt.species, "rayleigh")
+    result = rt.reflected_spectrum(
+        Atmosphere(*atmosphere), planet, surface=surface, orbital_distance=0.8, tile_size=3, exclude_mol=exclude,
+    )
     wavelength = np.asarray(result.wavelength)
     reflectance = np.interp(wavelength, surface.wavelength, surface.reflectance)
     geometry = reflected_geometry(None, wavelength.dtype)
@@ -134,7 +136,9 @@ def test_reflected_transparent_lambert_surface_and_ratio(opacity_file, atmospher
     np.testing.assert_allclose(result.fpfs, result.albedo * (1.1 * 6.3781e8 / (0.8 * 1.495978707e13))**2,
                                rtol=tolerance)
     assert result.albedo.dtype == result.fpfs.dtype == np.dtype(precision)
-    black = rt.reflected_spectrum(Atmosphere(*atmosphere), planet, phase=Phase(np.pi, 4, 3), surface=surface)
+    black = rt.reflected_spectrum(
+        Atmosphere(*atmosphere), planet, phase=Phase(np.pi, 4, 3), surface=surface, tile_size=3, exclude_mol=exclude,
+    )
     np.testing.assert_array_equal(black.albedo, 0.0)
     assert black.fpfs is None
 
@@ -173,7 +177,7 @@ def test_reflected_geometry_matches_core_before_and_after_new_phase():
 
 def test_reflected_patchy_streaming_batching_and_gradients(opacity_file, atmosphere):
     file = opacity_file("log10_uint16")
-    models = [Radtran(file, ["N2", "CO2"], opacity_mode=mode, tile_size=3)
+    models = [Radtran(file, ["N2", "CO2"], opacity_mode=mode)
               for mode in ("resident", "streamed")]
     profile, planet = Atmosphere(*atmosphere), Planet(1.0, 1.0)
     layers = np.sqrt(profile.pressures[:-1] * profile.pressures[1:])
@@ -185,7 +189,7 @@ def test_reflected_patchy_streaming_batching_and_gradients(opacity_file, atmosph
     phase = Phase(.7, 3, 2)
 
     def albedo(model, clouds, angle=phase):
-        return model.reflected_spectrum(profile, planet, surface=surface, clouds=clouds, phase=angle).albedo
+        return model.reflected_spectrum(profile, planet, surface=surface, clouds=clouds, phase=angle, tile_size=3).albedo
 
     resident, streamed = models
     actual = albedo(resident, patchy)
@@ -196,7 +200,7 @@ def test_reflected_patchy_streaming_batching_and_gradients(opacity_file, atmosph
     def spectrum(angle, forward):
         result = resident.reflected_spectrum(profile, planet, surface=surface, clouds=patchy,
                                             phase=replace(phase, angle=angle),
-                                            settings=ReflectedSettings(constant_forward=forward))
+                                            settings=ReflectedSettings(constant_forward=forward), tile_size=3)
         return result.albedo
 
     angles = jnp.array([.7, .91])

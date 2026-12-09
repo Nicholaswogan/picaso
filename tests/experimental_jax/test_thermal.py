@@ -42,14 +42,17 @@ def test_thermal_kernel_matches_numba(hard_surface):
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_transparent_thermal_surface_and_stellar_ratio(opacity_file, atmosphere, mode, precision):
-    rt = Radtran(opacity_file(empty=True), ["N2", "CO2"], include_rayleigh=False,
-                 tile_size=3, opacity_mode=mode, precision=precision)
+    rt = Radtran(opacity_file(empty=True), ["N2", "CO2"],
+                 opacity_mode=mode, precision=precision)
     profile = Atmosphere(*atmosphere)
     wave = np.asarray(rt.wavelength, dtype=np.float64)
     surface = Surface(True, [0.2, 0.6], [0.65, 1.6])
     star = Star(0.8)
     stellar = StellarSpectrum([0.75, 1.75], [1e12, 3e12])
-    result = rt.thermal_spectrum(profile, Planet(1., 1.), surface=surface, star=star, stellar_spectrum=stellar)
+    result = rt.thermal_spectrum(
+        profile, Planet(1., 1.), surface=surface, star=star, stellar_spectrum=stellar,
+        tile_size=3, exclude_mol=dict.fromkeys(rt.species, "rayleigh"),
+    )
     reflectance = np.interp(wave, surface.wavelength, surface.reflectance)
     expected = np.pi * _planck(wave, profile.temperatures[-1]) * (1.0 - reflectance)
     ratio = expected / np.interp(wave, stellar.wavelength, stellar.flux) * (6.3781e8 / (0.8 * 6.957e10))**2
@@ -96,9 +99,9 @@ def test_thermal_with_cloud_matches_experimental(opacity_file, atmosphere, therm
     finally:
         reference.opacities.close()
 
-    rt = Radtran(filename, species, weights, tile_size=3)
+    rt = Radtran(filename, species, weights)
     actual = rt.thermal_spectrum(Atmosphere(*atmosphere), planet, surface=surface, clouds=clouds,
-                                 exclude_mol=exclude)
+                                 exclude_mol=exclude, tile_size=3)
     assert actual.fpfs is None
     np.testing.assert_array_equal(actual.wavelength, expected.wavelength_um)
     # The solvers use different hydrostatic integration.
@@ -107,7 +110,7 @@ def test_thermal_with_cloud_matches_experimental(opacity_file, atmosphere, therm
 
 def test_patchy_thermal_batches_and_differentiates(opacity_file, atmosphere, thermal_cloud):
     filename = opacity_file("log10_uint16")
-    options = dict(tile_size=3, wavelength_range=(0.75, 2.0))
+    options = dict(wavelength_range=(0.75, 2.0))
     model = Radtran(filename, ["N2", "CO2"], **options)
     streamed = Radtran(filename, ["N2", "CO2"], opacity_mode="streamed", **options)
     profile, planet = Atmosphere(*atmosphere), Planet(1., 1.)
@@ -115,14 +118,14 @@ def test_patchy_thermal_batches_and_differentiates(opacity_file, atmosphere, the
 
     def spectrum(temperature, surface, clouds=cloud):
         return model.thermal_spectrum(profile._replace(temperatures=temperature), planet,
-                                      surface=surface, clouds=clouds).flux
+                                      surface=surface, clouds=clouds, tile_size=3).flux
 
     surface = Surface(True, 0.2)
     temperatures = jnp.stack((profile.temperatures, profile.temperatures + 5.0))
     actual = jax.jit(jax.vmap(spectrum, in_axes=(0, None)))(temperatures, surface)
     expected = np.stack([spectrum(t, surface) for t in temperatures])
     np.testing.assert_allclose(actual, expected, rtol=1e-12)
-    streamed_flux = streamed.thermal_spectrum(profile, planet, surface=surface, clouds=cloud).flux
+    streamed_flux = streamed.thermal_spectrum(profile, planet, surface=surface, clouds=cloud, tile_size=3).flux
     np.testing.assert_allclose(actual[0], streamed_flux, rtol=1e-12)
 
     uniform = thermal_cloud

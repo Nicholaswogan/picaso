@@ -15,22 +15,21 @@ def gpu():
     return devices[0]
 
 
-@pytest.mark.parametrize("precision,tile_size", [("float64", 3), ("float32", None)])
+@pytest.mark.parametrize("precision,tile_size", [("float64", 3), ("float32", "recommended")])
 def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmosphere):
     args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28., 44.])
-    reference = Radtran(*args, tile_size=3)
-    options = {} if tile_size is None else {"tile_size": tile_size}
-    model = Radtran(*args, device="gpu", precision=precision, **options)
+    reference = Radtran(*args)
+    model = Radtran(*args, device="gpu", precision=precision)
     assert model.device == gpu
-    assert model.tile_size == (model.wavelength.size if tile_size is None else tile_size)
+    assert model._resolve_tile_size("recommended") == model.wavelength.size
     assert all(table.device == gpu for table in model._tables)
     assert model._tables.molecular.dtype == model._tables.continuum.dtype == np.uint16
 
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1.2, 1.6), Star(0.95)
-    cpu_wavelength, cpu_depth = reference.transmission_spectrum(profile, planet, star=star)
+    cpu_wavelength, cpu_depth = reference.transmission_spectrum(profile, planet, star=star, tile_size=3)
     cpu_profile = jax.device_put(profile, reference.device)
-    wavelength, depth = model.transmission_spectrum(cpu_profile, planet, star=star)
+    wavelength, depth = model.transmission_spectrum(cpu_profile, planet, star=star, tile_size=tile_size)
     assert wavelength.device == depth.device == gpu
     assert wavelength.dtype == depth.dtype == np.dtype(precision)
     np.testing.assert_array_equal(wavelength, np.asarray(cpu_wavelength).astype(precision))
@@ -41,24 +40,27 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
     axes = Atmosphere(None, 0, None, None)
 
     def spectra(batch):
-        return model.transmission_spectrum(batch, planet, star=star)[1]
+        return model.transmission_spectrum(batch, planet, star=star, tile_size=tile_size)[1]
 
     actual = jax.jit(jax.vmap(spectra, in_axes=(axes,)))(profiles)
     assert actual.device == gpu
     expected = np.stack([
-        reference.transmission_spectrum(profile._replace(temperatures=t), planet, star=star)[1]
+        reference.transmission_spectrum(profile._replace(temperatures=t), planet, star=star, tile_size=3)[1]
         for t in profiles.temperatures
     ])
     assert np.max(np.abs(expected[0] - expected[1])) > spectrum_tolerance
     np.testing.assert_allclose(actual, expected, atol=spectrum_tolerance, rtol=0)
 
-    def gradient(rt):
+    def gradient(rt, width):
         def mean_depth(t):
-            return rt.transmission_spectrum(profile._replace(temperatures=t), planet, star=star)[1].mean() * 1e6
+            result = rt.transmission_spectrum(
+                profile._replace(temperatures=t), planet, star=star, tile_size=width,
+            )
+            return result.transit_depth.mean() * 1e6
 
         return jax.jit(jax.grad(mean_depth))(jax.device_put(profile.temperatures, rt.device))
 
-    actual_grad, expected_grad = gradient(model), gradient(reference)
+    actual_grad, expected_grad = gradient(model, tile_size), gradient(reference, 3)
     assert actual_grad.device == gpu
     assert np.isfinite(actual_grad).all() and np.any(np.asarray(expected_grad) != 0)
     gradient_tolerance = 3e-4 if precision == "float32" else 1e-10
@@ -72,7 +74,7 @@ def test_gpu_requires_resident_opacities(opacity_file):
 
 def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu):
     args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28.0, 44.0])
-    cpu = Radtran(*args, tile_size=3)
+    cpu = Radtran(*args)
     model = Radtran(*args, device="gpu", precision="float32")
     profile, planet = Atmosphere(*atmosphere), Planet(1.1, 1.2)
     levels = profile.pressures
@@ -83,8 +85,10 @@ def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu):
     surface = Surface(True, np.array([0.2, 0.35]), np.array([0.65, 1.7]))
 
     def spectrum(rt, temperature):
-        return rt.thermal_spectrum(profile._replace(temperatures=temperature), planet,
-                                   surface=surface, clouds=cloud).flux
+        return rt.thermal_spectrum(
+            profile._replace(temperatures=temperature), planet,
+            surface=surface, clouds=cloud, tile_size=3 if rt is cpu else "recommended",
+        ).flux
 
     temperatures = np.stack((profile.temperatures, profile.temperatures + 20))
     actual = jax.jit(jax.vmap(lambda t: spectrum(model, t)))(jax.device_put(temperatures, gpu))
@@ -95,7 +99,7 @@ def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu):
 
 def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu):
     args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28.0, 44.0])
-    cpu = Radtran(*args, tile_size=3, opacity_mode="streamed")
+    cpu = Radtran(*args, opacity_mode="streamed")
     model = Radtran(*args, device="gpu", precision="float32")
     profile, planet = Atmosphere(*atmosphere), Planet(1.1, 1.2)
     surface = Surface(True, 0.3)
@@ -105,8 +109,10 @@ def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu):
                    np.full_like(opd, 0.7), np.full_like(opd, 0.5))
 
     def spectrum(rt, angle):
-        return rt.reflected_spectrum(profile, planet, phase=Phase(angle, 4, 3),
-                                     surface=surface, clouds=cloud).albedo
+        return rt.reflected_spectrum(
+            profile, planet, phase=Phase(angle, 4, 3),
+            surface=surface, clouds=cloud, tile_size=3 if rt is cpu else "recommended",
+        ).albedo
 
     angles = np.array([0.0, 0.8])
     actual = jax.jit(jax.vmap(lambda angle: spectrum(model, angle)))(jax.device_put(angles, gpu))

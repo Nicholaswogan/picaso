@@ -9,7 +9,8 @@ import jax.numpy as jnp
 
 from .geometry import _DISK_NODES, _DISK_WEIGHTS
 from .opacity_kernels import (
-    accumulate_gas_tau, interpolate_tile, prepare_column_optics, prepare_scattering_grids, rayleigh_tau,
+    accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_column_optics,
+    prepare_scattering_grids, rayleigh_tau,
 )
 from .toon import layer_ratio, toon_matrix, toon_rhs
 
@@ -173,14 +174,12 @@ def resident_thermal(tables, axes, species_mu, wavelength, pressure, temperature
     atmosphere, interpolation = prepare_column_optics(axes, species_mu, pressure, temperature, mixing,
                                                 radius, mass, reference)
     cloud, surface = prepare_scattering_grids(cloud, surface, wavelength, tile_size)
-    padded = jnp.pad(wavelength, (0, -wavelength.size % tile_size), mode="edge")
-    starts = jnp.arange(padded.size // tile_size) * tile_size
 
-    @jax.checkpoint
-    def compute(start):
-        tile_wavelength = lax.dynamic_slice_in_dim(padded, start, tile_size)
+    @partial(jax.checkpoint, static_argnums=(1,))
+    def compute(start, width):
+        tile_wavelength = lax.dynamic_slice_in_dim(wavelength, start, width)
         return thermal_tile(tables, axes, atmosphere, interpolation, tile_wavelength, pressure,
-                            temperature, start, tile_size, encoding, opacity_unroll, mask, cloud,
+                            temperature, start, width, encoding, opacity_unroll, mask, cloud,
                             surface, hard_surface, start)
 
-    return lax.map(compute, starts).reshape(-1)[:wavelength.size]
+    return map_wavelength_tiles(compute, wavelength.size, tile_size)

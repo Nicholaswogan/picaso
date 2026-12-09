@@ -9,15 +9,20 @@ from picaso.elements import ELEMENTS
 from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star, TransmissionSpectrum, opacities
 
 
-def _spectrum(model, pressure, temperature, mixing):
-    return model.transmission_spectrum(Atmosphere(pressure, temperature, mixing), Planet(1.0, 1.0), star=Star(1.0))[1]
+def _spectrum(model, pressure, temperature, mixing, **options):
+    return model.transmission_spectrum(
+        Atmosphere(pressure, temperature, mixing), Planet(1.0, 1.0), star=Star(1.0), **options,
+    ).transit_depth
 
 
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 def test_transparent_atmosphere_returns_surface_depth(opacity_file, atmosphere, mode):
     model = Radtran(opacity_file(empty=True), ["N2", "CO2"], [28., 44.],
-                    tile_size=3, include_rayleigh=False, opacity_mode=mode)
-    result = model.spectrum(Atmosphere(*atmosphere), Planet(1.0, 1.0), star=Star(1.0))
+                    opacity_mode=mode)
+    result = model.spectrum(
+        Atmosphere(*atmosphere), Planet(1.0, 1.0), star=Star(1.0),
+        tile_size=3, exclude_mol=dict.fromkeys(model.species, "rayleigh"),
+    )
     assert Radtran.spectrum is Radtran.transmission_spectrum
     assert isinstance(result, TransmissionSpectrum)
     wavelength, depth = result
@@ -29,26 +34,30 @@ def test_transparent_atmosphere_returns_surface_depth(opacity_file, atmosphere, 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
 def test_tiles_batch_and_gradients_through_spectrum(opacity_file, atmosphere, storage):
     filename = opacity_file(storage)
-    tiled = Radtran(filename, ["N2", "CO2"], [28., 44.], tile_size=3, include_rayleigh=False)
-    full = Radtran(filename, ["N2", "CO2"], [28., 44.], tile_size=7, include_rayleigh=False)
+    model = Radtran(filename, ["N2", "CO2"], [28., 44.])
+    exclude = dict.fromkeys(model.species, "rayleigh")
     pressure, temperature, mixing = atmosphere
     inputs = Atmosphere(pressure, temperature, mixing)
     planet, star = Planet(1.0, 1.0), Star(1.0)
 
     def spectra(profile):
-        return tiled.transmission_spectrum(profile, planet, star=star)[1]
+        return model.transmission_spectrum(profile, planet, star=star, tile_size=3, exclude_mol=exclude)[1]
 
     temps = jnp.stack([temperature, temperature + 5])
     axes = Atmosphere(None, 0, None, None)
     actual = jax.jit(jax.vmap(spectra, in_axes=(axes,)))(inputs._replace(temperatures=temps))
-    expected = np.stack([_spectrum(full, pressure, t, mixing) for t in temps])
+    expected = np.stack([
+        _spectrum(model, pressure, t, mixing, tile_size=7, exclude_mol=exclude) for t in temps
+    ])
     np.testing.assert_allclose(actual, expected, rtol=2e-13)
-    compiled = jax.jit(tiled.transmission_spectrum)(inputs, planet, star=star)
+    compiled = jax.jit(lambda profile: model.transmission_spectrum(
+        profile, planet, star=star, tile_size=3, exclude_mol=exclude,
+    ))(inputs)
     assert isinstance(compiled, TransmissionSpectrum)
     np.testing.assert_allclose(compiled.transit_depth, expected[0], rtol=2e-13)
 
     def objective(profile, body, host_star):
-        return tiled.transmission_spectrum(profile, body, star=host_star)[1].sum()
+        return model.transmission_spectrum(profile, body, star=host_star, tile_size=3, exclude_mol=exclude)[1].sum()
 
     profile_grad, planet_grad, star_grad = jax.jit(jax.grad(objective, argnums=(0, 1, 2)))(
         inputs, planet, star,
@@ -107,16 +116,16 @@ def test_exclude_mol_matches_removing_opacity(opacity_file, atmosphere, mode, ki
         # CO2 is only the secondary partner of the CIA term.
         file["continuum/N2-N2"].attrs["secondary_species"] = "CO2"
     args = filename, ["N2", "CO2"]
-    options = dict(tile_size=3, opacity_mode=mode)
+    options = dict(opacity_mode=mode)
     model = Radtran(*args, **options)
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1., 1.), Star(1.)
-    _, unmasked = model.transmission_spectrum(profile, planet, star=star)
-    _, masked = model.transmission_spectrum(profile, planet, star=star, exclude_mol={"CO2": [kind]})
+    _, unmasked = model.transmission_spectrum(profile, planet, star=star, tile_size=3)
+    _, masked = model.transmission_spectrum(profile, planet, star=star, exclude_mol={"CO2": [kind]}, tile_size=3)
     with h5py.File(filename, "r+") as file:
         del file[dataset]
     reference = Radtran(*args, **options)
-    _, expected = reference.transmission_spectrum(profile, planet, star=star)
+    _, expected = reference.transmission_spectrum(profile, planet, star=star, tile_size=3)
     assert np.any(unmasked > masked)
     np.testing.assert_allclose(masked, expected, rtol=2e-13)
 
@@ -124,7 +133,6 @@ def test_exclude_mol_matches_removing_opacity(opacity_file, atmosphere, mode, ki
 def test_exclude_rayleigh_and_all_opacity_with_jit(opacity_file, atmosphere):
     args = opacity_file(), ["N2", "CO2"]
     model = Radtran(*args)
-    without_rayleigh = Radtran(*args, include_rayleigh=False)
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1., 1.), Star(1.)
 
@@ -133,8 +141,11 @@ def test_exclude_rayleigh_and_all_opacity_with_jit(opacity_file, atmosphere):
         return model.transmission_spectrum(profile, planet, star=star,
                               exclude_mol={"N2": "rayleigh", "CO2": "rayleigh"})[1]
 
-    np.testing.assert_allclose(depth(profile), without_rayleigh.transmission_spectrum(profile, planet, star=star)[1],
-                               rtol=2e-13)
+    eager = model.transmission_spectrum(
+        profile, planet, star=star, exclude_mol=dict.fromkeys(model.species, "rayleigh"),
+    )
+    np.testing.assert_allclose(depth(profile), eager.transit_depth, rtol=2e-13)
+    assert np.any(model.transmission_spectrum(profile, planet, star=star).transit_depth > depth(profile))
     _, single = model.transmission_spectrum(profile, planet, star=star, exclude_mol="CO2")
     _, by_type = model.transmission_spectrum(profile, planet, star=star, exclude_mol={"CO2": "all"})
     np.testing.assert_array_equal(single, by_type)
@@ -151,11 +162,11 @@ def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage, p
     filename = opacity_file(storage)
     args = (filename, ["N2", "CO2"], [28., 44.])
     # Five wavelengths, starting inside the file and ending in a partial tile.
-    kwargs = dict(tile_size=2, wavelength_range=(0.75, 1.75), precision=precision)
+    kwargs = dict(wavelength_range=(0.75, 1.75), precision=precision)
     resident = Radtran(*args, **kwargs)
     streamed = Radtran(*args, **kwargs, opacity_mode="streamed")
-    expected = _spectrum(resident, *atmosphere)
-    actual = _spectrum(streamed, *atmosphere)
+    expected = _spectrum(resident, *atmosphere, tile_size=2)
+    actual = _spectrum(streamed, *atmosphere, tile_size=2)
 
     np.testing.assert_array_equal(streamed.wavelength, resident.wavelength)
     assert streamed.wavelength.dtype == actual.dtype == expected.dtype == np.dtype(precision)
@@ -164,8 +175,8 @@ def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage, p
     np.testing.assert_allclose(actual, expected, rtol=rtol)
 
     pressure, temperature, mixing = atmosphere
-    updated = _spectrum(streamed, pressure, temperature + 10, mixing)
-    expected_updated = _spectrum(resident, pressure, temperature + 10, mixing)
+    updated = _spectrum(streamed, pressure, temperature + 10, mixing, tile_size=2)
+    expected_updated = _spectrum(resident, pressure, temperature + 10, mixing, tile_size=2)
     np.testing.assert_allclose(updated, expected_updated, rtol=rtol)
     np.testing.assert_allclose(actual, expected, rtol=rtol)
 
@@ -182,14 +193,14 @@ def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeyp
 
     monkeypatch.setattr(opacities, "_read_packed_tables", record)
     args = (opacity_file(storage), ["N2", "CO2"], [28., 44.])
-    resident = Radtran(*args, tile_size=3)
-    streamed = Radtran(*args, tile_size=3, opacity_mode="streamed")
+    resident = Radtran(*args)
+    streamed = Radtran(*args, opacity_mode="streamed")
     assert resident._tables.molecular.dtype == resident._tables.continuum.dtype == dtype
     pressure, temperature, mixing = atmosphere
     # All layers lie beyond the upper temperature grid edge.
     hot = np.full_like(temperature, 400.0)
-    np.testing.assert_allclose(_spectrum(streamed, pressure, hot, mixing),
-                               _spectrum(resident, pressure, hot, mixing), rtol=2e-13)
+    np.testing.assert_allclose(_spectrum(streamed, pressure, hot, mixing, tile_size=3),
+                               _spectrum(resident, pressure, hot, mixing, tile_size=3), rtol=2e-13)
     assert reads == [
         ((2, 5, 8), 0, 3), ((1,), 0, 3),
         ((2, 5, 8), 3, 3), ((1,), 3, 3),
@@ -211,8 +222,8 @@ def test_recommended_cpu_tiles(opacity_file, atmosphere, chunk, streamed_width):
     resident = Radtran(*args, **options)
     streamed = Radtran(*args, **options, opacity_mode="streamed")
 
-    assert resident.tile_size == 5
-    assert streamed.tile_size == streamed_width
+    assert resident._resolve_tile_size("recommended") == 5
+    assert streamed._resolve_tile_size("recommended") == streamed_width
     np.testing.assert_allclose(_spectrum(streamed, *atmosphere), _spectrum(resident, *atmosphere), rtol=2e-13)
 
 
@@ -220,8 +231,8 @@ def test_recommended_cpu_tiles(opacity_file, atmosphere, chunk, streamed_width):
 def test_recommended_cpu_tile_width_on_a_large_grid(opacity_file, chunk, streamed_width):
     filename = opacity_file(wavelength_chunk=chunk, wavelength_count=5001)
     args = (filename, ["N2", "CO2"], [28., 44.])
-    assert Radtran(*args, include_rayleigh=False).tile_size == 4096
-    assert Radtran(*args, include_rayleigh=False, opacity_mode="streamed").tile_size == streamed_width
+    assert Radtran(*args)._resolve_tile_size("recommended") == 4096
+    assert Radtran(*args, opacity_mode="streamed")._resolve_tile_size("recommended") == streamed_width
 
 
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
@@ -237,8 +248,7 @@ def test_cpu_opacity_unroll(opacity_file, atmosphere, mode, options, expected, m
     filename = opacity_file()
     with h5py.File(filename, "r+") as file:
         file.copy("continuum/N2-xs", "continuum/N2-xs-second")
-    model = Radtran(filename, ["N2", "CO2"], tile_size=3,
-                    include_rayleigh=False, opacity_mode=mode, **options)
+    model = Radtran(filename, ["N2", "CO2"], opacity_mode=mode, **options)
     assert model._opacity_unroll == expected
     if mode == "resident":
         return
@@ -251,7 +261,7 @@ def test_cpu_opacity_unroll(opacity_file, atmosphere, mode, options, expected, m
         return tile(*args, opacity_unroll=opacity_unroll, **kwargs)
 
     monkeypatch.setattr(package, "transit_tile", record_unroll)
-    _spectrum(model, *atmosphere)
+    _spectrum(model, *atmosphere, tile_size=3, exclude_mol=dict.fromkeys(model.species, "rayleigh"))
     assert used and set(used) == {expected}
 
 

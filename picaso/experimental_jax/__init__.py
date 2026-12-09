@@ -238,14 +238,6 @@ class Radtran:
     wavelength_range : tuple of float or None, optional
         Inclusive lower and upper wavelength bounds in microns. The default
         is None, which selects the full wavelength grid.
-    tile_size : int or {"recommended"}, optional
-        Positive wavelength count per tile. The default, "recommended",
-        uses the full selected grid on GPU and 4096 wavelengths on
-        resident CPU. Streamed mode uses the common HDF5 wavelength chunk
-        width when all selected opacity datasets share one and 4096
-        otherwise. The resolved width is capped at the selected grid size.
-    include_rayleigh : bool, optional
-        Include Rayleigh scattering. The default is True.
     opacity_mode : {"resident", "streamed"}, optional
         "resident" loads the tables at setup. "streamed" reads one
         wavelength tile at a time from disk and requires a CPU.
@@ -273,27 +265,18 @@ class Radtran:
         Selected wavelength grid in microns.
     species : tuple of str
         Species names in mixing-ratio row order.
-    tile_size : int
-        Resolved maximum number of wavelengths per tile.
     device : jax.Device
         JAX device used for the calculation and its outputs.
     """
 
     def __init__(self, opacity_filename, species, molecular_weights=None, *,
-                 wavelength_range=None, tile_size="recommended", include_rayleigh=True,
+                 wavelength_range=None,
                  opacity_mode="resident", precision="float64", device="cpu", cpu_opacity_unroll=1):
         if precision not in ("float32", "float64"):
             raise ValueError("precision must be 'float32' or 'float64'")
         if precision == "float64" and not jax.config.x64_enabled:
             raise ValueError("Radtran requires JAX float64. Set JAX_ENABLE_X64=1 before setup.")
         self._dtype = np.dtype(precision)
-        if isinstance(tile_size, str):
-            if tile_size != "recommended":
-                raise ValueError("tile_size must be a positive integer or 'recommended'")
-        else:
-            tile_size = operator.index(tile_size)
-            if tile_size <= 0:
-                raise ValueError("tile_size must be positive")
         if opacity_mode not in ("resident", "streamed"):
             raise ValueError("opacity_mode must be 'resident' or 'streamed'")
         if device not in ("cpu", "gpu"):
@@ -325,7 +308,6 @@ class Radtran:
             raise ValueError("provide one finite positive molecular weight per species")
         self._species = species
         self._device = jax.devices(device)[0]
-        self._include_rayleigh = include_rayleigh
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range)
         if device == "gpu":
             self._opacity_unroll = _GPU_OPACITY_UNROLL
@@ -333,20 +315,17 @@ class Radtran:
             max_unroll = max(1, source.axes.molecular_species.size, source.axes.continuum_primary.size)
             self._opacity_unroll = (max_unroll if cpu_opacity_unroll == "full"
                                     else min(cpu_opacity_unroll, max_unroll))
-        if tile_size == "recommended":
-            tile_size = self._recommended_tile_size(source, opacity_mode, device)
+        self._recommended_width = self._recommended_tile_size(source, opacity_mode, device)
         self.wavelength, self._axes, self._species_mu, self._encoding = self._put_inputs(
             (source.wavelength, source.axes, weights, source.encoding),
         )
-        self._tile_size = min(tile_size, self.wavelength.size)
         self._source = source if opacity_mode == "streamed" else None
         if self._source is None:
-            width = ((self.wavelength.size + self._tile_size - 1) // self._tile_size) * self._tile_size
+            width = self.wavelength.size
             tables = source.allocate(width)
             with source.open() as file:
                 source.read(file, 0, tables)
-            self._tables = OpacityTile(*self._put_inputs(tables),
-                                       self._rayleigh_tile(source.wavelength, width))
+            self._tables = OpacityTile(*self._put_inputs(tables), self._rayleigh_tile(source.wavelength, width))
 
     @staticmethod
     def _recommended_tile_size(source, opacity_mode, device):
@@ -365,9 +344,6 @@ class Radtran:
         return jax.device_put(jax.tree_util.tree_map(cast, inputs), self._device)
 
     def _rayleigh_tile(self, wavelength, width):
-        if not self._include_rayleigh:
-            with jax.default_device(self._device):
-                return jnp.zeros((len(self.species), width), dtype=self._dtype)
         if wavelength.size < width:
             # An infinite wavelength gives zero scattering in the padded columns.
             wavelength = np.pad(wavelength, (0, width - wavelength.size), constant_values=np.inf)
@@ -378,10 +354,18 @@ class Radtran:
         """JAX device that holds the opacity data and spectra."""
         return self._device
 
-    @property
-    def tile_size(self):
-        """Resolved number of wavelengths per calculation tile."""
-        return self._tile_size
+    def _resolve_tile_size(self, tile_size):
+        if isinstance(tile_size, str):
+            if tile_size != "recommended":
+                raise ValueError("tile_size must be a positive integer or 'recommended'")
+            tile_size = self._recommended_width
+        else:
+            if isinstance(tile_size, (bool, np.bool_)):
+                raise TypeError("tile_size must be a positive integer or 'recommended'")
+            tile_size = operator.index(tile_size)
+            if tile_size <= 0:
+                raise ValueError("tile_size must be positive")
+        return min(tile_size, self.wavelength.size)
 
     @property
     def species(self):
@@ -389,7 +373,8 @@ class Radtran:
         return self._species
 
     def transmission_spectrum(self, atmosphere: Atmosphere, planet: Planet, *, star: Star,
-                              clouds: Optional[Clouds] = None, exclude_mol=None) -> TransmissionSpectrum:
+                              clouds: Optional[Clouds] = None, exclude_mol=None,
+                              tile_size="recommended") -> TransmissionSpectrum:
         """Compute a transmission spectrum for one atmosphere.
 
         Parameters
@@ -405,6 +390,13 @@ class Radtran:
             linearly in wavelength and held constant beyond each endpoint.
             For patchy clouds, the two column depths are mixed by limb area.
             The default is None for a clear atmosphere.
+        tile_size : int or {"recommended"}, optional
+            Positive wavelength count per tile. The default, "recommended",
+            uses the full selected grid on GPU and 4096 wavelengths on
+            resident CPU. Streamed mode uses the common HDF5 wavelength chunk
+            width when all selected opacity datasets share one and 4096
+            otherwise. The resolved width is capped at the selected grid size.
+            Keep this argument static when using JAX transformations.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Species whose opacity contributions to omit. A name or
             collection of names omits all contributions from those species.
@@ -442,6 +434,7 @@ class Radtran:
         in the function being transformed. Under JAX transformations, cloud
         inputs must already satisfy their documented grid and value constraints.
         """
+        tile_size = self._resolve_tile_size(tile_size)
         if not isinstance(star, Star):
             raise TypeError("transmission_spectrum expects a Star input")
         pressure, temperature, mixing, radius, mass, reference = self._column_inputs(atmosphere, planet)
@@ -452,10 +445,10 @@ class Radtran:
         cloud, mask = self._scene_inputs(clouds, pressure, exclude_mol)
         if self._source is None:
             depth = resident_spectrum(self._tables, self._axes, self._species_mu,
-                                      self.wavelength, *inputs, self._tile_size, self._encoding,
+                                      self.wavelength, *inputs, tile_size, self._encoding,
                                       self._opacity_unroll, mask, cloud)
         else:
-            depth = self._streamed_spectrum(inputs, mask, cloud)
+            depth = self._streamed_spectrum(inputs, mask, cloud, tile_size)
         return TransmissionSpectrum(self.wavelength, depth)
 
     spectrum = transmission_spectrum
@@ -463,7 +456,7 @@ class Radtran:
     def thermal_spectrum(self, atmosphere: Atmosphere, planet: Planet, *,
                          surface: Optional[Surface] = None, star: Optional[Star] = None,
                          stellar_spectrum: Optional[StellarSpectrum] = None,
-                         clouds: Optional[Clouds] = None, exclude_mol=None):
+                         clouds: Optional[Clouds] = None, exclude_mol=None, tile_size="recommended"):
         """Compute the top-of-atmosphere thermal spectrum for one atmosphere.
 
         Parameters
@@ -485,6 +478,13 @@ class Radtran:
             Layer optical properties, including explicit `w0` and `g0`
             arrays for thermal calculations. The default is None. For
             patchy clouds, the two column fluxes are mixed by area.
+        tile_size : int or {"recommended"}, optional
+            Positive wavelength count per tile. The default, "recommended",
+            uses the full selected grid on GPU and 4096 wavelengths on
+            resident CPU. Streamed mode uses the common HDF5 wavelength chunk
+            width when all selected opacity datasets share one and 4096
+            otherwise. The resolved width is capped at the selected grid size.
+            Keep this argument static when using JAX transformations.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Opacity contributions to omit. See `transmission_spectrum`.
 
@@ -502,17 +502,18 @@ class Radtran:
         requires an eager call. The two-stream calculation uses the
         scattering-weighted asymmetry of clouds and Rayleigh scattering.
         """
+        tile_size = self._resolve_tile_size(tile_size)
         inputs = self._column_inputs(atmosphere, planet)
         cloud, mask = self._scene_inputs(clouds, inputs[0], exclude_mol, scattering=True)
         surface, surface_props = self._surface_inputs(surface)
         stellar = self._stellar_input(star, stellar_spectrum)
         if self._source is None:
             flux = resident_thermal(self._tables, self._axes, self._species_mu, self.wavelength, *inputs,
-                                    self._tile_size, self._encoding, self._opacity_unroll, mask,
+                                    tile_size, self._encoding, self._opacity_unroll, mask,
                                     cloud, surface_props, surface.hard_surface)
         else:
             self._require_eager((inputs, cloud, surface_props, stellar))
-            flux = self._streamed_thermal(inputs, mask, cloud, surface_props, surface.hard_surface)
+            flux = self._streamed_thermal(inputs, mask, cloud, surface_props, surface.hard_surface, tile_size)
         if stellar is None:
             return ThermalSpectrum(self.wavelength, flux)
         radius, grid, spectrum = stellar
@@ -522,7 +523,7 @@ class Radtran:
     def reflected_spectrum(self, atmosphere: Atmosphere, planet: Planet, *,
                            settings: Optional[ReflectedSettings] = None, phase: Optional[Phase] = None,
                            surface: Optional[Surface] = None, clouds: Optional[Clouds] = None,
-                           orbital_distance=None, exclude_mol=None):
+                           orbital_distance=None, exclude_mol=None, tile_size="recommended"):
         """Compute the reflected spectrum of a horizontally uniform planet.
 
         Parameters
@@ -548,6 +549,13 @@ class Radtran:
         orbital_distance : float or None, optional
             Planet-star separation in AU for the reflected flux ratio. The
             default returns albedo alone.
+        tile_size : int or {"recommended"}, optional
+            Positive wavelength count per tile. The default, "recommended",
+            uses the full selected grid on GPU and 4096 wavelengths on
+            resident CPU. Streamed mode uses the common HDF5 wavelength chunk
+            width when all selected opacity datasets share one and 4096
+            otherwise. The resolved width is capped at the selected grid size.
+            Keep this argument static when using JAX transformations.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Opacity contributions to omit. See `transmission_spectrum`.
 
@@ -565,6 +573,7 @@ class Radtran:
         core PICASO. Resident mode supports JAX transforms with fixed
         quadrature sizes and scattering choices. Streamed mode is eager.
         """
+        tile_size = self._resolve_tile_size(tile_size)
         inputs = self._column_inputs(atmosphere, planet)
         cloud, mask = self._scene_inputs(clouds, inputs[0], exclude_mol, scattering=True)
         _, surface_props = self._surface_inputs(surface)
@@ -590,11 +599,11 @@ class Radtran:
 
         if self._source is None:
             albedo = resident_reflected(self._tables, self._axes, self._species_mu, self.wavelength, inputs,
-                                        self._tile_size, self._encoding, self._opacity_unroll, mask,
+                                        tile_size, self._encoding, self._opacity_unroll, mask,
                                         cloud, surface_props, phase, settings)
         else:
             self._require_eager((inputs, cloud, surface_props, phase, settings, distance))
-            albedo = self._streamed_reflected(inputs, mask, cloud, surface_props, phase, settings)
+            albedo = self._streamed_reflected(inputs, mask, cloud, surface_props, phase, settings, tile_size)
         flux_ratio = None if distance is None else albedo * ((inputs[3] / _AU_CGS) / distance)**2
         return ReflectedSpectrum(self.wavelength, albedo, flux_ratio)
 
@@ -723,58 +732,58 @@ class Radtran:
         if any(isinstance(value, jax.core.Tracer) for value in jax.tree_util.tree_leaves(inputs)):
             raise TypeError("streamed spectra use host HDF5 I/O and require an eager call")
 
-    def _streamed_spectrum(self, inputs, mask, cloud):
+    def _streamed_spectrum(self, inputs, mask, cloud, tile_size):
         self._require_eager((inputs, cloud))
         atmosphere, geometry, interpolation = prepare_spectrum(self._axes, self._species_mu, *inputs)
         cloud_opacity = None
         if cloud is not None:
             grid, opd, patch = cloud
-            cloud_opacity = opd, spectral_brackets(grid, self.wavelength, self._tile_size), patch
+            cloud_opacity = opd, spectral_brackets(grid, self.wavelength, tile_size), patch
 
         def evaluate(tables, packed, start, wavelength):
-            return transit_tile(tables, self._axes, (atmosphere, geometry, packed), 0, self._tile_size,
+            return transit_tile(tables, self._axes, (atmosphere, geometry, packed), 0, tile_size,
                                 self._encoding, opacity_unroll=self._opacity_unroll, mask=mask,
                                 cloud=cloud_opacity, cloud_start=start)
 
-        return self._streamed_tiles(interpolation, evaluate)
+        return self._streamed_tiles(interpolation, evaluate, tile_size)
 
-    def _streamed_thermal(self, inputs, mask, cloud, surface, hard_surface):
+    def _streamed_thermal(self, inputs, mask, cloud, surface, hard_surface, tile_size):
         atmosphere, interpolation = prepare_column_optics(self._axes, self._species_mu, *inputs)
-        cloud, surface = prepare_scattering_grids(cloud, surface, self.wavelength, self._tile_size)
+        cloud, surface = prepare_scattering_grids(cloud, surface, self.wavelength, tile_size)
         pressure, temperature = inputs[:2]
 
         def evaluate(tables, packed, start, wavelength):
-            wavelength = self._put_inputs(np.pad(wavelength, (0, self._tile_size - wavelength.size), mode="edge"))
+            wavelength = self._put_inputs(np.pad(wavelength, (0, tile_size - wavelength.size), mode="edge"))
             return thermal_tile(tables, self._axes, atmosphere, packed, wavelength, pressure, temperature,
-                                0, self._tile_size, self._encoding, self._opacity_unroll, mask, cloud,
+                                0, tile_size, self._encoding, self._opacity_unroll, mask, cloud,
                                 surface, hard_surface, start)
 
-        return self._streamed_tiles(interpolation, evaluate)
+        return self._streamed_tiles(interpolation, evaluate, tile_size)
 
-    def _streamed_reflected(self, inputs, mask, cloud, surface, phase, settings):
+    def _streamed_reflected(self, inputs, mask, cloud, surface, phase, settings, tile_size):
         atmosphere, interpolation = prepare_column_optics(self._axes, self._species_mu, *inputs)
-        cloud, surface = prepare_scattering_grids(cloud, surface, self.wavelength, self._tile_size)
+        cloud, surface = prepare_scattering_grids(cloud, surface, self.wavelength, tile_size)
         with jax.default_device(self._device):
             geometry = reflected_geometry(phase, self._dtype)
 
         def evaluate(tables, packed, start, wavelength):
-            return reflected_tile(tables, self._axes, atmosphere, packed, 0, self._tile_size,
+            return reflected_tile(tables, self._axes, atmosphere, packed, 0, tile_size,
                                   self._encoding, self._opacity_unroll, mask, cloud, surface,
                                   geometry, settings, start)
 
-        return self._streamed_tiles(interpolation, evaluate)
+        return self._streamed_tiles(interpolation, evaluate, tile_size)
 
-    def _streamed_tiles(self, interpolation, evaluate):
+    def _streamed_tiles(self, interpolation, evaluate, tile_size):
         rows, packed = select_opacity_rows(interpolation)
         packed = jax.device_put(packed, self._device)
-        tile = self._source.allocate_packed(self._tile_size, rows)
+        tile = self._source.allocate_packed(tile_size, rows)
         spectrum = np.empty(self.wavelength.shape, dtype=self._dtype)
         with self._source.open() as file:
-            for start in range(0, self.wavelength.size, self._tile_size):
+            for start in range(0, self.wavelength.size, tile_size):
                 count = self._source.read_packed(file, start, tile, rows)
                 wavelength = self._source.wavelength[start:start + count]
                 tables = OpacityTile(*self._put_inputs(tile),
-                                     self._rayleigh_tile(wavelength, self._tile_size))
+                                     self._rayleigh_tile(wavelength, tile_size))
                 result = evaluate(tables, packed, start, wavelength)
                 # Synchronize before the next read overwrites the host tile.
                 spectrum[start:start + count] = np.asarray(result)[:count]
