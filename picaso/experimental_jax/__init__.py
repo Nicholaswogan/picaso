@@ -580,11 +580,12 @@ class Radtran:
         Notes
         -----
         This is the top-of-atmosphere Toon spectrum with elastic Rayleigh
-        scattering. The incident stellar spectrum cancels in the normalized
-        elastic albedo. The delta-Eddington correction uses the cloud share
-        of scattering, so mixed cloud and Rayleigh optics can differ from
-        core PICASO. Both storage modes support JAX transforms with fixed
-        quadrature sizes and scattering choices. Streamed mode reads from
+        scattering by default. The incident stellar spectrum cancels in
+        the normalized elastic albedo. The delta-Eddington correction uses
+        the cloud share of scattering, so mixed cloud and Rayleigh optics can differ from
+        core PICASO. Set `ReflectedSettings.raman` to "pollack" for the
+        wavelength-only correction. Both storage modes support JAX transforms
+        with fixed quadrature sizes and scattering choices. Streamed mode reads from
         a fixed, read-only opacity file and rereads tiles in reverse mode.
         """
         tile_size = self._resolve_tile_size(tile_size)

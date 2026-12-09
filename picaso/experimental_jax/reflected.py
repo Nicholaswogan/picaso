@@ -15,6 +15,7 @@ from .opacity_kernels import (
     accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_column_optics,
     prepare_scattering_grids, rayleigh_tau,
 )
+from .raman import _RAYLEIGH_BASELINE, pollack_factor
 from .streaming import stream_tiles
 from .toon import layer_ratio, toon_matrix, toon_rhs
 
@@ -45,11 +46,17 @@ class ReflectedSettings:
     constant_back, constant_forward : float, optional
         Multipliers of cloud asymmetry for the backward and forward
         Henyey-Greenstein lobes, in [-1, 1]. Defaults are -0.5 and 1.
+    raman : {"none", "pollack"}, optional
+        Raman correction for reflected light. The default is "none".
+        "pollack" applies PICASO's wavelength-only correction to the
+        Rayleigh contribution to single-scattering albedo. It is intended
+        for hydrogen atmospheres and requires no stellar spectrum.
 
     Notes
     -----
-    The first four options are static under JAX transformations. The
-    numerical scattering parameters are dynamic scalar leaves.
+    Phase-function choices, the coefficient scheme, delta-Eddington, and
+    Raman mode are static under JAX transformations. The numerical
+    phase-function parameters are dynamic scalar leaves.
     """
 
     single_phase: str = "TTHG_ray"
@@ -61,6 +68,7 @@ class ReflectedSettings:
     frac_c: ArrayLike = 2.0
     constant_back: ArrayLike = -0.5
     constant_forward: ArrayLike = 1.0
+    raman: str = "none"
 
     def __post_init__(self):
         if self.single_phase not in ("TTHG_ray", "TTHG", "OTHG", "cahoy"):
@@ -71,15 +79,18 @@ class ReflectedSettings:
             raise ValueError("invalid reflected toon_coefficients")
         if not isinstance(self.delta_eddington, bool):
             raise TypeError("delta_eddington must be a bool")
+        if self.raman not in ("none", "pollack"):
+            raise ValueError("raman must be 'none' or 'pollack'")
 
     def tree_flatten(self):
         leaves = self.frac_a, self.frac_b, self.frac_c, self.constant_back, self.constant_forward
-        options = self.single_phase, self.multi_phase, self.toon_coefficients, self.delta_eddington
+        options = self.single_phase, self.multi_phase, self.toon_coefficients, self.delta_eddington, self.raman
         return leaves, options
 
     @classmethod
     def tree_unflatten(cls, options, leaves):
-        return cls(*options, *leaves)
+        *static, raman = options
+        return cls(*static, *leaves, raman=raman)
 
 
 class _Optics(NamedTuple):
@@ -93,7 +104,8 @@ def _cumulative(dtau):
     return jnp.pad(jnp.cumsum(dtau, axis=0), ((1, 0), (0, 0)))
 
 
-def reflected_optics(gas, rayleigh, cloud_depth, cloud_albedo, asymmetry, delta_eddington):
+def reflected_optics(gas, rayleigh, cloud_depth, cloud_albedo, asymmetry, delta_eddington,
+                     raman_factor=_RAYLEIGH_BASELINE):
     """Form the original and diffuse optical properties of a wavelength tile."""
     dtau = gas + rayleigh + cloud_depth
     cloud_scattering = cloud_depth * cloud_albedo
@@ -103,7 +115,7 @@ def reflected_optics(gas, rayleigh, cloud_depth, cloud_albedo, asymmetry, delta_
     g = jnp.broadcast_to(jnp.where(cloud_scattering > 0.0, asymmetry, 0.0), dtau.shape)
     # Keep the original undelta-scaled Rayleigh convention of the core solver.
     ceiling = 1.0 - max(1e-8, jnp.finfo(dtau.dtype).eps / 2.0)
-    albedo = jnp.minimum(layer_ratio(0.99999 * rayleigh + cloud_scattering, dtau), ceiling)
+    albedo = jnp.minimum(layer_ratio(raman_factor * rayleigh + cloud_scattering, dtau), ceiling)
     original = _Optics(dtau, _cumulative(dtau), albedo, g)
     if delta_eddington:
         # The forward peak belongs to cloud scattering. Keep Rayleigh in
@@ -352,7 +364,7 @@ def solve_reflected_tile(original, diffuse, cloud_fraction, ray_fraction, reflec
 
 @partial(jax.jit, static_argnames=("width", "opacity_unroll", "angle_group"))
 def reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding, opacity_unroll,
-                   mask, cloud, surface, geometry, settings, spectral_start, angle_group=1):
+                   mask, cloud, surface, geometry, settings, spectral_start, angle_group=1, raman=None):
     rayleigh = rayleigh_tau(tables, atmosphere, start, width, mask)
     gas = accumulate_gas_tau(jnp.zeros_like(rayleigh), tables, axes, atmosphere, interpolate,
                              start, width, encoding, opacity_unroll, mask)
@@ -360,9 +372,10 @@ def reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding
     # species sum into one pass over the tile per species.
     gas, rayleigh = lax.optimization_barrier((gas, rayleigh))
     reflectance = interpolate_tile(*surface, spectral_start, width)
+    factor = _RAYLEIGH_BASELINE if raman is None else lax.dynamic_slice_in_dim(raman, spectral_start, width)
 
     def solve(depth, albedo, asymmetry):
-        optics = reflected_optics(gas, rayleigh, depth, albedo, asymmetry, settings.delta_eddington)
+        optics = reflected_optics(gas, rayleigh, depth, albedo, asymmetry, settings.delta_eddington, factor)
         return solve_reflected_tile(*optics, reflectance, geometry, settings, angle_group)
 
     if cloud is None:
@@ -383,11 +396,12 @@ def resident_reflected(tables, axes, species_mu, wavelength, inputs, tile_size, 
     atmosphere, interpolate = prepare_column_optics(axes, species_mu, *inputs)
     cloud, surface = prepare_scattering_grids(cloud, surface, wavelength, tile_size)
     geometry = reflected_geometry(phase, wavelength.dtype)
+    raman = pollack_factor(wavelength) if settings.raman == "pollack" else None
 
     @partial(jax.checkpoint, static_argnums=(1,))
     def compute(start, width):
         return reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding,
-                              opacity_unroll, mask, cloud, surface, geometry, settings, start, angle_group)
+                              opacity_unroll, mask, cloud, surface, geometry, settings, start, angle_group, raman)
 
     return map_wavelength_tiles(compute, wavelength.size, tile_size)
 
@@ -398,9 +412,13 @@ def streamed_reflected(source, species, axes, species_mu, wavelength, inputs, ti
     atmosphere, interpolation = prepare_column_optics(axes, species_mu, *inputs)
     cloud, surface = prepare_scattering_grids(cloud, surface, wavelength, tile_size)
     geometry = reflected_geometry(phase, wavelength.dtype)
+    raman = pollack_factor(wavelength) if settings.raman == "pollack" else None
+
+    if raman is not None:
+        raman = jnp.pad(raman, (0, -wavelength.size % tile_size), constant_values=_RAYLEIGH_BASELINE)
 
     def evaluate(tables, packed, start):
         return reflected_tile(tables, axes, atmosphere, packed, 0, tile_size, encoding,
-                              opacity_unroll, mask, cloud, surface, geometry, settings, start, angle_group)
+                              opacity_unroll, mask, cloud, surface, geometry, settings, start, angle_group, raman)
 
     return stream_tiles(source, species, axes, wavelength, interpolation, tile_size, evaluate)

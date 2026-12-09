@@ -1,4 +1,5 @@
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -225,3 +226,62 @@ def test_reflected_angle_group_requires_a_positive_integer(opacity_file, atmosph
     model = Radtran(opacity_file(), ["N2", "CO2"])
     with pytest.raises(error):
         model.reflected_spectrum(Atmosphere(*atmosphere), Planet(1.0, 1.0), angle_group=angle_group)
+
+
+def test_pollack_optics_matches_core_lookup(optical_inputs):
+    from picaso.experimental_jax.raman import pollack_factor
+
+    reference = Path(__file__).resolve().parents[2] / "reference/opacities/raman_fortran.txt"
+    grid, values = np.loadtxt(reference).T
+    gas, rayleigh, cloud, w0, asymmetry = optical_inputs
+    wave = jnp.array([0.28, 0.42235, 0.53505, 1.1])
+    expected = np.minimum(np.interp(np.asarray(wave), grid, values), 0.99999)
+    factor = jax.jit(pollack_factor)(wave)
+    np.testing.assert_allclose(factor, expected, rtol=1e-14)
+    dense_wave = np.linspace(0.25, 1.1, 2048)
+    dense_expected = np.minimum(np.interp(dense_wave, grid, values), 0.99999)
+    np.testing.assert_allclose(jax.jit(pollack_factor)(dense_wave), dense_expected, rtol=1e-14)
+
+    original, diffuse, cloud_fraction, _ = reflected_optics(gas, rayleigh, cloud, w0, asymmetry, True, factor)
+    depth = gas + rayleigh + cloud
+    albedo = (expected * rayleigh + cloud * w0) / depth
+    correction = cloud_fraction * asymmetry**2
+    np.testing.assert_allclose(original.dtau, depth, rtol=1e-14)
+    np.testing.assert_allclose(original.albedo, albedo, rtol=1e-14)
+    np.testing.assert_allclose(diffuse.dtau, depth * (1 - albedo * correction), rtol=1e-14)
+
+
+def test_pollack_reflected_spectrum_tiles_batch_and_differentiate(opacity_file, atmosphere):
+    args = opacity_file(empty=True), ["H2"]
+    resident = Radtran(*args)
+    streamed = Radtran(*args, opacity_mode="streamed")
+    pressure, temperature, _ = atmosphere
+    planet, surface = Planet(1., 1.), Surface(True, 0.25)
+    layers = np.sqrt(pressure[:-1] * pressure[1:])
+    w0 = np.full((layers.size, 2), 0.8)
+    settings = ReflectedSettings(raman="pollack")
+
+    def spectrum(model, scale, tile_size, settings):
+        profile = Atmosphere(pressure, temperature, np.ones((1, pressure.size)))
+        clouds = Clouds([0.5, 2.0], layers, scale * w0, w0, 0.5 * w0, hole_fraction=0.4)
+        return model.reflected_spectrum(profile, planet, settings=settings, surface=surface,
+                                        clouds=clouds, tile_size=tile_size).albedo
+
+    def candidate(scale):
+        return spectrum(streamed, scale, 3, settings)
+
+    def reference(scale):
+        return spectrum(resident, scale, 7, settings)
+
+    expected = reference(0.2)
+    elastic = spectrum(resident, 0.2, 7, ReflectedSettings())
+    assert expected[0] < elastic[0]
+    np.testing.assert_array_equal(expected[1:], elastic[1:])
+    np.testing.assert_allclose(candidate(0.2), expected, rtol=2e-12)
+    scales = jnp.array([0.2, 0.4])
+    np.testing.assert_allclose(jax.jit(jax.vmap(candidate))(scales),
+                               jax.vmap(reference)(scales), rtol=2e-12)
+    grad = jax.jit(jax.grad(lambda scale: candidate(scale).sum()))(0.2)
+    expected_grad = jax.grad(lambda scale: reference(scale).sum())(0.2)
+    assert np.isfinite(grad) and abs(expected_grad) > 0
+    np.testing.assert_allclose(grad, expected_grad, rtol=2e-11)
