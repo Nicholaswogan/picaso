@@ -67,6 +67,21 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
     np.testing.assert_allclose(actual_grad, expected_grad, atol=1e-9, rtol=gradient_tolerance)
 
 
+def test_recommended_gpu_tile_caps_the_width_on_a_large_grid(gpu, opacity_file, atmosphere):
+    size = 16385
+    filename = opacity_file("log10_uint16", wavelength_count=size)
+    model = Radtran(filename, ["N2", "CO2"], device="gpu", precision="float32")
+    assert model._resolve_tile_size("recommended") == 16384
+    assert model._resolve_tile_size(size) == size
+
+    inputs = Atmosphere(*atmosphere), Planet(1.2, 1.6)
+    options = dict(star=Star(0.95))
+    default = model.transmission_spectrum(*inputs, **options).transit_depth
+    full = model.transmission_spectrum(*inputs, **options, tile_size=size).transit_depth
+    assert default.device == gpu and default.shape == (size,)
+    np.testing.assert_allclose(default, full, rtol=5e-6)
+
+
 def test_gpu_requires_resident_opacities(opacity_file):
     with pytest.raises(ValueError, match="GPU execution requires resident opacities"):
         Radtran(opacity_file(), ["N2", "CO2"], [28., 44.], device="gpu", opacity_mode="streamed")

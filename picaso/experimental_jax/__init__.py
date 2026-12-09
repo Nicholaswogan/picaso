@@ -23,6 +23,7 @@ _M_EARTH_CGS = 5.972167867791379e27
 _R_SUN_CGS = 6.957e10
 _AU_CGS = 1.495978707e13
 _DEFAULT_TILE_SIZE = 4096
+_DEFAULT_GPU_TILE_SIZE = 16384
 # Cap the number of opacity contributions in each unrolled group.
 _GPU_OPACITY_UNROLL = 9
 
@@ -332,7 +333,7 @@ class Radtran:
         if opacity_mode == "streamed":
             return source.wavelength_chunk_size or _DEFAULT_TILE_SIZE
         if device == "gpu":
-            return source.wavelength.size
+            return _DEFAULT_GPU_TILE_SIZE
         return _DEFAULT_TILE_SIZE
 
     def _put_inputs(self, inputs):
@@ -392,11 +393,13 @@ class Radtran:
             The default is None for a clear atmosphere.
         tile_size : int or {"recommended"}, optional
             Positive wavelength count per tile. The default, "recommended",
-            uses the full selected grid on GPU and 4096 wavelengths on
-            resident CPU. Streamed mode uses the common HDF5 wavelength chunk
-            width when all selected opacity datasets share one and 4096
-            otherwise. The resolved width is capped at the selected grid size.
-            Keep this argument static when using JAX transformations.
+            uses up to 16384 wavelengths on GPU and 4096 on resident CPU.
+            Streamed mode uses the common HDF5 wavelength chunk width when
+            all selected opacity datasets share one and 4096 otherwise.
+            All widths are capped at the selected grid size. On GPU, use a
+            smaller width if memory is tight, or try the full grid to reduce
+            single-spectrum latency when memory permits. Keep this argument
+            static when using JAX transformations.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Species whose opacity contributions to omit. A name or
             collection of names omits all contributions from those species.
@@ -480,11 +483,13 @@ class Radtran:
             patchy clouds, the two column fluxes are mixed by area.
         tile_size : int or {"recommended"}, optional
             Positive wavelength count per tile. The default, "recommended",
-            uses the full selected grid on GPU and 4096 wavelengths on
-            resident CPU. Streamed mode uses the common HDF5 wavelength chunk
-            width when all selected opacity datasets share one and 4096
-            otherwise. The resolved width is capped at the selected grid size.
-            Keep this argument static when using JAX transformations.
+            uses up to 16384 wavelengths on GPU and 4096 on resident CPU.
+            Streamed mode uses the common HDF5 wavelength chunk width when
+            all selected opacity datasets share one and 4096 otherwise.
+            All widths are capped at the selected grid size. On GPU, use a
+            smaller width if memory is tight, or try the full grid to reduce
+            single-spectrum latency when memory permits. Keep this argument
+            static when using JAX transformations.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Opacity contributions to omit. See `transmission_spectrum`.
 
@@ -551,11 +556,13 @@ class Radtran:
             default returns albedo alone.
         tile_size : int or {"recommended"}, optional
             Positive wavelength count per tile. The default, "recommended",
-            uses the full selected grid on GPU and 4096 wavelengths on
-            resident CPU. Streamed mode uses the common HDF5 wavelength chunk
-            width when all selected opacity datasets share one and 4096
-            otherwise. The resolved width is capped at the selected grid size.
-            Keep this argument static when using JAX transformations.
+            uses up to 16384 wavelengths on GPU and 4096 on resident CPU.
+            Streamed mode uses the common HDF5 wavelength chunk width when
+            all selected opacity datasets share one and 4096 otherwise.
+            All widths are capped at the selected grid size. On GPU, use a
+            smaller width if memory is tight, or try the full grid to reduce
+            single-spectrum latency when memory permits. Keep this argument
+            static when using JAX transformations.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Opacity contributions to omit. See `transmission_spectrum`.
 
