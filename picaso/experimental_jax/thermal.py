@@ -12,6 +12,7 @@ from .opacity_kernels import (
     accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_column_optics,
     prepare_scattering_grids, rayleigh_tau,
 )
+from .streaming import stream_tiles
 from .toon import layer_ratio, toon_matrix, toon_rhs
 
 _PLANCK_SCALE = 2.0 * 6.62607004e-27 * 2.99792458e10**2 * 1e20
@@ -183,3 +184,21 @@ def resident_thermal(tables, axes, species_mu, wavelength, pressure, temperature
                             surface, hard_surface, start)
 
     return map_wavelength_tiles(compute, wavelength.size, tile_size)
+
+
+@partial(jax.jit, static_argnames=("source", "species", "tile_size", "opacity_unroll", "hard_surface"))
+def streamed_thermal(source, species, axes, species_mu, wavelength, inputs,
+                     tile_size, encoding, opacity_unroll, mask, cloud, surface, hard_surface):
+    atmosphere, interpolation = prepare_column_optics(axes, species_mu, *inputs)
+    cloud, surface = prepare_scattering_grids(cloud, surface, wavelength, tile_size)
+    pressure, temperature = inputs[:2]
+    # Use finite wavelengths in the last tile for the Planck calculation.
+    padded = jnp.pad(wavelength, (0, -wavelength.size % tile_size), mode="edge")
+
+    def evaluate(tables, packed, start):
+        wave = lax.dynamic_slice_in_dim(padded, start, tile_size)
+        return thermal_tile(tables, axes, atmosphere, packed, wave, pressure, temperature,
+                            0, tile_size, encoding, opacity_unroll, mask, cloud,
+                            surface, hard_surface, start)
+
+    return stream_tiles(source, species, axes, wavelength, interpolation, tile_size, evaluate)

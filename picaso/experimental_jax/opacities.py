@@ -63,34 +63,6 @@ def opacity_mask(species, exclude_mol):
                          for kind in _OPACITY_TYPES))
 
 
-def _compact_rows(rows, *weights):
-    """Return sorted source rows and the corresponding packed interpolation indices."""
-    rows = np.asarray(rows)
-    for axis, weight in enumerate(weights):
-        # At a grid endpoint, both indices can refer to the sole contributing row.
-        weight = np.asarray(weight)
-        low, high = np.moveaxis(rows, axis, 0)
-        rows = np.moveaxis(np.stack((np.where(weight == 1.0, high, low),
-                                     np.where(weight == 0.0, low, high))), 0, axis)
-    source, packed = np.unique(rows, return_inverse=True)
-    return source, packed.reshape(rows.shape).astype(np.int32)
-
-
-def select_opacity_rows(interpolation):
-    """Prepare the HDF5 row selection and remap interpolation once per atmosphere."""
-    selected, packed = [], []
-    for interp in interpolation:
-        if interp is None:
-            selected.append(np.empty(0, dtype=np.intp))
-            packed.append(None)
-        else:
-            rows, *weights = interp
-            source, indices = _compact_rows(rows, *weights)
-            selected.append(source)
-            packed.append((indices, *weights))
-    return tuple(selected), tuple(packed)
-
-
 def _axis(header, name, *, allow_empty=False):
     values = np.asarray(header[name], dtype=np.float64)
     if (values.ndim != 1 or (not values.size and not allow_empty)

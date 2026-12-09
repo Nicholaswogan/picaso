@@ -15,6 +15,7 @@ from .opacity_kernels import (
     accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_column_optics,
     prepare_scattering_grids, rayleigh_tau,
 )
+from .streaming import stream_tiles
 from .toon import layer_ratio, toon_matrix, toon_rhs
 
 
@@ -389,3 +390,17 @@ def resident_reflected(tables, axes, species_mu, wavelength, inputs, tile_size, 
                               opacity_unroll, mask, cloud, surface, geometry, settings, start, angle_group)
 
     return map_wavelength_tiles(compute, wavelength.size, tile_size)
+
+
+@partial(jax.jit, static_argnames=("source", "species", "tile_size", "opacity_unroll", "angle_group"))
+def streamed_reflected(source, species, axes, species_mu, wavelength, inputs, tile_size, encoding,
+                       opacity_unroll, mask, cloud, surface, phase, settings, angle_group):
+    atmosphere, interpolation = prepare_column_optics(axes, species_mu, *inputs)
+    cloud, surface = prepare_scattering_grids(cloud, surface, wavelength, tile_size)
+    geometry = reflected_geometry(phase, wavelength.dtype)
+
+    def evaluate(tables, packed, start):
+        return reflected_tile(tables, axes, atmosphere, packed, 0, tile_size, encoding,
+                              opacity_unroll, mask, cloud, surface, geometry, settings, start, angle_group)
+
+    return stream_tiles(source, species, axes, wavelength, interpolation, tile_size, evaluate)

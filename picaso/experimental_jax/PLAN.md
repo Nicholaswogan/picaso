@@ -127,11 +127,9 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
   likelihood should compose directly with the spectrum call. Pass resident table
   arrays as explicit operands to compiled code so large tables can be reused
   across calls.
-- In streamed mode, keep HDF5 reads on the host. Streamed transmission
-  supports JAX transforms by default with fixed-shape tile reads and tilewise
-  rereading in reverse mode. Extend that design to thermal and reflected
-  light and verify bounded working memory before promising transforms on
-  those entry points. Document the supported transforms and I/O tradeoffs.
+- In streamed mode, keep HDF5 reads on the host. Use fixed-shape tile
+  reads and reread tiles in reverse mode for transmission, thermal emission,
+  and reflected light. Verify compilation reuse and bounded working memory.
   Define the gradient contract at interpolation knots, clipping boundaries,
   and correlated-k sorting ties as those paths land.
 

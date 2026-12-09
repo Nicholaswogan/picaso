@@ -10,13 +10,13 @@ from jax.typing import ArrayLike
 import numpy as np
 
 from .atmosphere import _R_EARTH_CGS
-from .geometry import Phase, reflected_geometry
+from .geometry import Phase
 from .molecular_weights import get_weights
-from .opacities import ResampledOpacitySource, opacity_mask, select_opacity_rows
-from .opacity_kernels import OpacityTile, prepare_column_optics, prepare_scattering_grids
+from .opacities import ResampledOpacitySource, opacity_mask
+from .opacity_kernels import OpacityTile
 from .rayleigh import cross_sections
-from .reflected import ReflectedSettings, reflected_tile, resident_reflected
-from .thermal import resident_thermal, thermal_tile
+from .reflected import ReflectedSettings, resident_reflected, streamed_reflected
+from .thermal import resident_thermal, streamed_thermal
 from .transmission import resident_spectrum, streamed_spectrum
 
 _M_EARTH_CGS = 5.972167867791379e27
@@ -326,7 +326,7 @@ class Radtran:
             tables = source.allocate(width)
             with source.open() as file:
                 source.read(file, 0, tables)
-            self._tables = OpacityTile(*self._put_inputs(tables), self._rayleigh_tile(source.wavelength, width))
+            self._tables = OpacityTile(*self._put_inputs(tables), cross_sections(self.wavelength, self.species))
 
     @staticmethod
     def _recommended_tile_size(source, opacity_mode, device):
@@ -343,12 +343,6 @@ class Radtran:
             return array
 
         return jax.device_put(jax.tree_util.tree_map(cast, inputs), self._device)
-
-    def _rayleigh_tile(self, wavelength, width):
-        if wavelength.size < width:
-            # An infinite wavelength gives zero scattering in the padded columns.
-            wavelength = np.pad(wavelength, (0, width - wavelength.size), constant_values=np.inf)
-        return cross_sections(self._put_inputs(wavelength), self.species)
 
     @property
     def device(self):
@@ -503,11 +497,12 @@ class Radtran:
 
         Notes
         -----
-        Resident mode supports JIT compilation, batching, and differentiation.
-        Supply valid values when tracing, and capture species exclusions and
-        surface boundary type outside the differentiated inputs. Streamed mode
-        requires an eager call. The two-stream calculation uses the
-        scattering-weighted asymmetry of clouds and Rayleigh scattering.
+        Both storage modes support JIT compilation, batching, and autodiff.
+        Streamed mode reads from a fixed, read-only opacity file and rereads
+        tiles in reverse mode. Supply valid values when tracing, and capture
+        species exclusions and surface boundary type outside differentiated
+        inputs. The calculation uses the scattering-weighted asymmetry of
+        clouds and Rayleigh scattering.
         """
         tile_size = self._resolve_tile_size(tile_size)
         inputs = self._column_inputs(atmosphere, planet)
@@ -519,8 +514,11 @@ class Radtran:
                                     tile_size, self._encoding, self._opacity_unroll, mask,
                                     cloud, surface_props, surface.hard_surface)
         else:
-            self._require_eager((inputs, cloud, surface_props, stellar))
-            flux = self._streamed_thermal(inputs, mask, cloud, surface_props, surface.hard_surface, tile_size)
+            flux = streamed_thermal(
+                self._source, self.species, self._axes, self._species_mu, self.wavelength,
+                inputs, tile_size, self._encoding, self._opacity_unroll, mask,
+                cloud, surface_props, surface.hard_surface,
+            )
         if stellar is None:
             return ThermalSpectrum(self.wavelength, flux)
         radius, grid, spectrum = stellar
@@ -585,8 +583,9 @@ class Radtran:
         scattering. The incident stellar spectrum cancels in the normalized
         elastic albedo. The delta-Eddington correction uses the cloud share
         of scattering, so mixed cloud and Rayleigh optics can differ from
-        core PICASO. Resident mode supports JAX transforms with fixed
-        quadrature sizes and scattering choices. Streamed mode is eager.
+        core PICASO. Both storage modes support JAX transforms with fixed
+        quadrature sizes and scattering choices. Streamed mode reads from
+        a fixed, read-only opacity file and rereads tiles in reverse mode.
         """
         tile_size = self._resolve_tile_size(tile_size)
         if isinstance(angle_group, (bool, np.bool_)):
@@ -622,9 +621,11 @@ class Radtran:
                                         tile_size, self._encoding, self._opacity_unroll, mask,
                                         cloud, surface_props, phase, settings, angle_group)
         else:
-            self._require_eager((inputs, cloud, surface_props, phase, settings, distance))
-            albedo = self._streamed_reflected(inputs, mask, cloud, surface_props, phase, settings,
-                                              tile_size, angle_group)
+            albedo = streamed_reflected(
+                self._source, self.species, self._axes, self._species_mu, self.wavelength,
+                inputs, tile_size, self._encoding, self._opacity_unroll, mask,
+                cloud, surface_props, phase, settings, angle_group,
+            )
         flux_ratio = None if distance is None else albedo * ((inputs[3] / _AU_CGS) / distance)**2
         return ReflectedSpectrum(self.wavelength, albedo, flux_ratio)
 
@@ -747,53 +748,6 @@ class Radtran:
         grid, flux = self._spectral_input(spectrum.wavelength, spectrum.flux, "stellar spectrum",
                                           np.finfo(self._dtype).tiny, np.inf)
         return radius * _R_SUN_CGS, grid, flux
-
-    @staticmethod
-    def _require_eager(inputs):
-        if any(isinstance(value, jax.core.Tracer) for value in jax.tree_util.tree_leaves(inputs)):
-            raise TypeError("streamed spectra use host HDF5 I/O and require an eager call")
-
-    def _streamed_thermal(self, inputs, mask, cloud, surface, hard_surface, tile_size):
-        atmosphere, interpolation = prepare_column_optics(self._axes, self._species_mu, *inputs)
-        cloud, surface = prepare_scattering_grids(cloud, surface, self.wavelength, tile_size)
-        pressure, temperature = inputs[:2]
-
-        def evaluate(tables, packed, start, wavelength):
-            wavelength = self._put_inputs(np.pad(wavelength, (0, tile_size - wavelength.size), mode="edge"))
-            return thermal_tile(tables, self._axes, atmosphere, packed, wavelength, pressure, temperature,
-                                0, tile_size, self._encoding, self._opacity_unroll, mask, cloud,
-                                surface, hard_surface, start)
-
-        return self._streamed_tiles(interpolation, evaluate, tile_size)
-
-    def _streamed_reflected(self, inputs, mask, cloud, surface, phase, settings, tile_size, angle_group):
-        atmosphere, interpolation = prepare_column_optics(self._axes, self._species_mu, *inputs)
-        cloud, surface = prepare_scattering_grids(cloud, surface, self.wavelength, tile_size)
-        with jax.default_device(self._device):
-            geometry = reflected_geometry(phase, self._dtype)
-
-        def evaluate(tables, packed, start, wavelength):
-            return reflected_tile(tables, self._axes, atmosphere, packed, 0, tile_size,
-                                  self._encoding, self._opacity_unroll, mask, cloud, surface,
-                                  geometry, settings, start, angle_group)
-
-        return self._streamed_tiles(interpolation, evaluate, tile_size)
-
-    def _streamed_tiles(self, interpolation, evaluate, tile_size):
-        rows, packed = select_opacity_rows(interpolation)
-        packed = jax.device_put(packed, self._device)
-        tile = self._source.allocate_packed(tile_size, rows)
-        spectrum = np.empty(self.wavelength.shape, dtype=self._dtype)
-        with self._source.open() as file:
-            for start in range(0, self.wavelength.size, tile_size):
-                count = self._source.read_packed(file, start, tile, rows)
-                wavelength = self._source.wavelength[start:start + count]
-                tables = OpacityTile(*self._put_inputs(tile),
-                                     self._rayleigh_tile(wavelength, tile_size))
-                result = evaluate(tables, packed, start, wavelength)
-                # Synchronize before the next read overwrites the host tile.
-                spectrum[start:start + count] = np.asarray(result)[:count]
-        return jax.device_put(spectrum, self._device)
 
 
 __all__ = [

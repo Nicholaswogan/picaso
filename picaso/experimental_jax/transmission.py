@@ -1,24 +1,17 @@
 """Tiled JAX transmission geometry and radiative transfer."""
 
 from functools import partial
-from inspect import signature
 
 import jax
 from jax import lax
 import jax.numpy as jnp
-import numpy as np
 
 from .atmosphere import _AMU, _R_EARTH_CGS, prepare_atmosphere
 from .opacity_kernels import (
-    OpacityTile, accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_interpolation,
+    accumulate_gas_tau, interpolate_tile, map_wavelength_tiles, prepare_interpolation,
     rayleigh_tau, spectral_brackets,
 )
-from .rayleigh import cross_sections
-
-# JAX 0.4.26 used sequential batching by default for pure callbacks.
-_CALLBACK_BATCHING = (
-    {"vmap_method": "sequential"} if "vmap_method" in signature(jax.pure_callback).parameters else {}
-)
+from .streaming import stream_tiles
 
 
 def prepare_geometry(atmosphere, star_radius):
@@ -108,56 +101,14 @@ def streamed_spectrum(source, species, axes, species_mu, wavelength, inputs,
                       tile_size, encoding, opacity_unroll, mask, cloud):
     """Read fixed-shape opacity tiles from a read-only file inside the JAX loop."""
     atmosphere, geometry, interpolation = prepare_spectrum(axes, species_mu, *inputs)
-    wavelengths = jnp.pad(wavelength, (0, -wavelength.size % tile_size), constant_values=jnp.inf)
-    starts = jnp.arange(wavelengths.size // tile_size) * tile_size
     cloud_opacity = None
     if cloud is not None:
         grid, opd, patch = cloud
         cloud_opacity = opd, spectral_brackets(grid, wavelength, tile_size), patch
 
-    row_counts = (axes.pressure_log10.size * axes.temperature.size, axes.continuum_temperature.size)
-    selected, packed = [], []
-    for interp, row_count in zip(interpolation, row_counts):
-        if interp is None:
-            selected.append(jnp.empty(0, dtype=jnp.int32))
-            packed.append(None)
-        else:
-            rows, *weights = interp
-            # Preserve both brackets even at zero or unit weight. A bracket
-            # absent from the forward value can still affect its derivative.
-            rows = rows.astype(jnp.int32)
-            indices, inverse = jnp.unique(
-                rows, return_inverse=True, size=min(rows.size, row_count), fill_value=-1,
-            )
-            selected.append(indices)
-            packed.append((inverse.reshape(rows.shape), *weights))
-    prepared = atmosphere, geometry, tuple(packed)
-    dtype = np.dtype(wavelength.dtype)
-    layout = source.allocate_packed(tile_size, selected)
-    result_spec = jax.tree_util.tree_map(
-        lambda table: jax.ShapeDtypeStruct(table.shape, dtype if table.dtype.kind == "f" else table.dtype),
-        layout,
-    )
-
-    def read_tile(start, *rows):
-        # Only integer offsets and row IDs cross the callback boundary.
-        rows = tuple(np.asarray(row) for row in rows)
-        tables = source.allocate_packed(tile_size, rows)
-        used = tuple(row[row >= 0] for row in rows)
-        with source.open() as file:
-            source.read_packed(file, int(start), tables, used)
-        return jax.tree_util.tree_map(
-            lambda table, spec: table.astype(spec.dtype, copy=False), tables, result_spec,
-        )
-
-    @jax.checkpoint
-    def compute(start):
-        # Including the read in the checkpoint lets the backward pass reread
-        # each tile instead of retaining the opacity arrays from the forward pass.
-        gas = jax.pure_callback(read_tile, result_spec, start, *selected, **_CALLBACK_BATCHING)
-        wave = lax.dynamic_slice_in_dim(wavelengths, start, tile_size)
-        tables = OpacityTile(*gas, cross_sections(wave, species))
+    def evaluate(tables, packed, start):
+        prepared = atmosphere, geometry, packed
         return transit_tile(tables, axes, prepared, 0, tile_size, encoding,
                             opacity_unroll, mask, cloud_opacity, start)
 
-    return lax.map(compute, starts).reshape(-1)[:wavelength.size]
+    return stream_tiles(source, species, axes, wavelength, interpolation, tile_size, evaluate)
