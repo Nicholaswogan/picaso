@@ -276,7 +276,8 @@ def test_pollack_reflected_spectrum_tiles_batch_and_differentiate(opacity_file, 
     expected = reference(0.2)
     elastic = spectrum(resident, 0.2, 7, ReflectedSettings())
     assert expected[0] < elastic[0]
-    np.testing.assert_array_equal(expected[1:], elastic[1:])
+    # The separate JIT paths can round differently where Pollack is inactive.
+    np.testing.assert_allclose(expected[1:], elastic[1:], rtol=1e-14, atol=0)
     np.testing.assert_allclose(candidate(0.2), expected, rtol=2e-12)
     scales = jnp.array([0.2, 0.4])
     np.testing.assert_allclose(jax.jit(jax.vmap(candidate))(scales),
