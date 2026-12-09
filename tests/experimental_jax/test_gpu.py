@@ -112,7 +112,8 @@ def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu):
     np.testing.assert_allclose(actual, expected, rtol=5e-5)
 
 
-def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu):
+@pytest.mark.parametrize("angle_group", [1, 4, 64])
+def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu, angle_group):
     args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28.0, 44.0])
     cpu = Radtran(*args, opacity_mode="streamed")
     model = Radtran(*args, device="gpu", precision="float32")
@@ -123,10 +124,12 @@ def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu):
     cloud = Clouds(np.array([0.65, 1.7]), np.sqrt(levels[:-1] * levels[1:]), opd,
                    np.full_like(opd, 0.7), np.full_like(opd, 0.5))
 
+    # Fifteen rays leave one padded ray with a cap of four.
     def spectrum(rt, angle):
         return rt.reflected_spectrum(
-            profile, planet, phase=Phase(angle, 4, 3),
-            surface=surface, clouds=cloud, tile_size=3 if rt is cpu else "recommended",
+            profile, planet, phase=Phase(angle, 5, 3),
+            surface=surface, clouds=cloud, tile_size=3,
+            angle_group=1 if rt is cpu else angle_group,
         ).albedo
 
     angles = np.array([0.0, 0.8])

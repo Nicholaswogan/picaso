@@ -299,7 +299,8 @@ def _reflected_angle(geometry, coefficients, optics, reflectance, direct_phase, 
     return intensity
 
 
-def solve_reflected_tile(original, diffuse, cloud_fraction, ray_fraction, reflectance, geometry, settings):
+def solve_reflected_tile(original, diffuse, cloud_fraction, ray_fraction, reflectance, geometry, settings,
+                         angle_group=1):
     """Solve a column and integrate its top-of-atmosphere reflected intensities."""
     g = cloud_fraction * diffuse.asymmetry
     w = diffuse.albedo
@@ -319,20 +320,38 @@ def solve_reflected_tile(original, diffuse, cloud_fraction, ray_fraction, reflec
     coefficients = g1, g2, eigenvalue, gamma, growth, ep, em, coupling, factors, cloud_fraction, ray_fraction
     direct = _direct_phase(original.asymmetry, cloud_fraction, ray_fraction, geometry.cos_phase, settings)
 
+    def intensity(incident, viewing):
+        return _reflected_angle((incident, viewing), coefficients, (original, diffuse),
+                                reflectance, direct, settings)
+
+    incident, viewing, weight = geometry[:3]
+    count = weight.size
+    # Use the fewest groups allowed by the cap and split the work evenly.
+    steps = (count + angle_group - 1) // angle_group
+    group_width = (count + steps - 1) // steps
+    if group_width > 1:
+        pad = (0, steps * group_width - count)
+        grouped_shape = (steps, group_width)
+        # Pad with copies of the final ray at zero weight.
+        incident = jnp.pad(incident, pad, mode="edge").reshape(grouped_shape)
+        viewing = jnp.pad(viewing, pad, mode="edge").reshape(grouped_shape)
+        weight = jnp.pad(weight, pad).reshape(grouped_shape)
+
     @partial(jax.checkpoint, prevent_cse=False)
     def accumulate(albedo, ray):
         incident, viewing, weight = ray
-        intensity = _reflected_angle((incident, viewing), coefficients, (original, diffuse),
-                                     reflectance, direct, settings)
-        return albedo + weight * intensity, None
+        if group_width > 1:
+            intensities = jax.vmap(intensity)(incident, viewing)
+            return albedo + (weight[:, None] * intensities).sum(axis=0), None
+        return albedo + weight * intensity(incident, viewing), None
 
-    albedo, _ = lax.scan(accumulate, jnp.zeros_like(w[0]), geometry[:3])
+    albedo, _ = lax.scan(accumulate, jnp.zeros_like(w[0]), (incident, viewing, weight))
     return albedo
 
 
-@partial(jax.jit, static_argnames=("width", "opacity_unroll"))
+@partial(jax.jit, static_argnames=("width", "opacity_unroll", "angle_group"))
 def reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding, opacity_unroll,
-                   mask, cloud, surface, geometry, settings, spectral_start):
+                   mask, cloud, surface, geometry, settings, spectral_start, angle_group=1):
     rayleigh = rayleigh_tau(tables, atmosphere, start, width, mask)
     gas = accumulate_gas_tau(jnp.zeros_like(rayleigh), tables, axes, atmosphere, interpolate,
                              start, width, encoding, opacity_unroll, mask)
@@ -343,7 +362,7 @@ def reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding
 
     def solve(depth, albedo, asymmetry):
         optics = reflected_optics(gas, rayleigh, depth, albedo, asymmetry, settings.delta_eddington)
-        return solve_reflected_tile(*optics, reflectance, geometry, settings)
+        return solve_reflected_tile(*optics, reflectance, geometry, settings, angle_group)
 
     if cloud is None:
         return solve(0.0, 0.0, 0.0)
@@ -357,9 +376,9 @@ def reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding
     return (1.0 - fraction) * full + fraction * hole
 
 
-@partial(jax.jit, static_argnames=("tile_size", "opacity_unroll"))
+@partial(jax.jit, static_argnames=("tile_size", "opacity_unroll", "angle_group"))
 def resident_reflected(tables, axes, species_mu, wavelength, inputs, tile_size, encoding, opacity_unroll,
-                       mask, cloud, surface, phase, settings):
+                       mask, cloud, surface, phase, settings, angle_group=1):
     atmosphere, interpolate = prepare_column_optics(axes, species_mu, *inputs)
     cloud, surface = prepare_scattering_grids(cloud, surface, wavelength, tile_size)
     geometry = reflected_geometry(phase, wavelength.dtype)
@@ -367,6 +386,6 @@ def resident_reflected(tables, axes, species_mu, wavelength, inputs, tile_size, 
     @partial(jax.checkpoint, static_argnums=(1,))
     def compute(start, width):
         return reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding,
-                              opacity_unroll, mask, cloud, surface, geometry, settings, start)
+                              opacity_unroll, mask, cloud, surface, geometry, settings, start, angle_group)
 
     return map_wavelength_tiles(compute, wavelength.size, tile_size)

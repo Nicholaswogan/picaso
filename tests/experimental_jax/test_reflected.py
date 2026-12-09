@@ -186,14 +186,18 @@ def test_reflected_patchy_streaming_batching_and_gradients(opacity_file, atmosph
                    np.full_like(opd, .78), np.full_like(opd, .45))
     patchy = cloud._replace(hole_fraction=.35, hole_opacity_scale=.2)
     surface = Surface(True, .2)
-    phase = Phase(.7, 3, 2)
+    phase = Phase(.7, 5, 3)
 
-    def albedo(model, clouds, angle=phase):
-        return model.reflected_spectrum(profile, planet, surface=surface, clouds=clouds, phase=angle, tile_size=3).albedo
+    def albedo(model, clouds, angle=phase, angle_group=1):
+        return model.reflected_spectrum(
+            profile, planet, surface=surface, clouds=clouds, phase=angle, tile_size=3, angle_group=angle_group,
+        ).albedo
 
     resident, streamed = models
     actual = albedo(resident, patchy)
     np.testing.assert_allclose(actual, albedo(streamed, patchy), rtol=2e-12)
+    # The cap of four pads the final group of this 15-ray quadrature.
+    np.testing.assert_allclose(actual, albedo(streamed, patchy, angle_group=4), rtol=2e-12)
     thin = cloud._replace(opd=cloud.opd * .2)
     np.testing.assert_allclose(actual, .65 * albedo(resident, cloud) + .35 * albedo(resident, thin), rtol=2e-12)
 
@@ -213,3 +217,11 @@ def test_reflected_patchy_streaming_batching_and_gradients(opacity_file, atmosph
     expected = (objective(.7 + h, .9 - h) - objective(.7 - h, .9 + h)) / (2 * h)
     assert np.isfinite(derivative).all()
     np.testing.assert_allclose(derivative[0] - derivative[1], expected, rtol=2e-6)
+
+
+@pytest.mark.parametrize("angle_group, error", [(0, ValueError), (-1, ValueError),
+                                                (2.5, TypeError), (True, TypeError)])
+def test_reflected_angle_group_requires_a_positive_integer(opacity_file, atmosphere, angle_group, error):
+    model = Radtran(opacity_file(), ["N2", "CO2"])
+    with pytest.raises(error):
+        model.reflected_spectrum(Atmosphere(*atmosphere), Planet(1.0, 1.0), angle_group=angle_group)

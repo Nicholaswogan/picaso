@@ -528,7 +528,7 @@ class Radtran:
     def reflected_spectrum(self, atmosphere: Atmosphere, planet: Planet, *,
                            settings: Optional[ReflectedSettings] = None, phase: Optional[Phase] = None,
                            surface: Optional[Surface] = None, clouds: Optional[Clouds] = None,
-                           orbital_distance=None, exclude_mol=None, tile_size="recommended"):
+                           orbital_distance=None, exclude_mol=None, tile_size="recommended", angle_group=1):
         """Compute the reflected spectrum of a horizontally uniform planet.
 
         Parameters
@@ -563,6 +563,12 @@ class Radtran:
             smaller width if memory is tight, or try the full grid to reduce
             single-spectrum latency when memory permits. Keep this argument
             static when using JAX transformations.
+        angle_group : int, optional
+            Maximum number of disk quadrature rays solved together. The
+            default is 1. Larger groups can improve GPU throughput and
+            increase temporary memory use. Try 5 for the standard full-phase
+            quadrature. Reduce the group or tile size if GPU memory is tight.
+            Keep this argument static when using JAX transformations.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Opacity contributions to omit. See `transmission_spectrum`.
 
@@ -581,6 +587,11 @@ class Radtran:
         quadrature sizes and scattering choices. Streamed mode is eager.
         """
         tile_size = self._resolve_tile_size(tile_size)
+        if isinstance(angle_group, (bool, np.bool_)):
+            raise TypeError("angle_group must be a positive integer")
+        angle_group = operator.index(angle_group)
+        if angle_group <= 0:
+            raise ValueError("angle_group must be a positive integer")
         inputs = self._column_inputs(atmosphere, planet)
         cloud, mask = self._scene_inputs(clouds, inputs[0], exclude_mol, scattering=True)
         _, surface_props = self._surface_inputs(surface)
@@ -607,10 +618,11 @@ class Radtran:
         if self._source is None:
             albedo = resident_reflected(self._tables, self._axes, self._species_mu, self.wavelength, inputs,
                                         tile_size, self._encoding, self._opacity_unroll, mask,
-                                        cloud, surface_props, phase, settings)
+                                        cloud, surface_props, phase, settings, angle_group)
         else:
             self._require_eager((inputs, cloud, surface_props, phase, settings, distance))
-            albedo = self._streamed_reflected(inputs, mask, cloud, surface_props, phase, settings, tile_size)
+            albedo = self._streamed_reflected(inputs, mask, cloud, surface_props, phase, settings,
+                                              tile_size, angle_group)
         flux_ratio = None if distance is None else albedo * ((inputs[3] / _AU_CGS) / distance)**2
         return ReflectedSpectrum(self.wavelength, albedo, flux_ratio)
 
@@ -767,7 +779,7 @@ class Radtran:
 
         return self._streamed_tiles(interpolation, evaluate, tile_size)
 
-    def _streamed_reflected(self, inputs, mask, cloud, surface, phase, settings, tile_size):
+    def _streamed_reflected(self, inputs, mask, cloud, surface, phase, settings, tile_size, angle_group):
         atmosphere, interpolation = prepare_column_optics(self._axes, self._species_mu, *inputs)
         cloud, surface = prepare_scattering_grids(cloud, surface, self.wavelength, tile_size)
         with jax.default_device(self._device):
@@ -776,7 +788,7 @@ class Radtran:
         def evaluate(tables, packed, start, wavelength):
             return reflected_tile(tables, self._axes, atmosphere, packed, 0, tile_size,
                                   self._encoding, self._opacity_unroll, mask, cloud, surface,
-                                  geometry, settings, start)
+                                  geometry, settings, start, angle_group)
 
         return self._streamed_tiles(interpolation, evaluate, tile_size)
 
