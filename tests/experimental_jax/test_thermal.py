@@ -72,7 +72,7 @@ def thermal_cloud(atmosphere):
 
 
 @pytest.mark.parametrize("patchy", [False, True])
-def test_thermal_with_cloud_matches_experimental(opacity_file, atmosphere, thermal_cloud, patchy):
+def test_thermal_with_cloud_matches_experimental(numba_reference, opacity_file, atmosphere, thermal_cloud, patchy):
     filename = opacity_file("log10_uint16")
     pressure, temperature, mixing = atmosphere
     species, weights = ["N2", "CO2"], np.array([28., 44.])
@@ -86,7 +86,7 @@ def test_thermal_with_cloud_matches_experimental(opacity_file, atmosphere, therm
     if patchy:
         clouds = clouds._replace(hole_fraction=0.4, hole_opacity_scale=0.2)
         legacy_options = dict(do_holes=True, fhole=0.4, fthin_cld=0.2)
-    reference = numba_rt.Radtran(filename)
+    reference = numba_reference(filename)
     try:
         expected = reference.spectrum(
             numba_rt.Atmosphere(species, pressure, temperature, mixing.copy(), species_mu=weights),

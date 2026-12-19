@@ -87,7 +87,8 @@ def test_patchy_clouds_mix_column_depths(opacity_file, atmosphere, clouds, mode)
     np.testing.assert_allclose(depth(patch), 0.6 * cloudy + 0.4 * clear, rtol=2e-13)
     np.testing.assert_allclose(depth(patch._replace(hole_opacity_scale=0.2)),
                                0.6 * cloudy + 0.4 * thin, rtol=2e-13)
-    np.testing.assert_array_equal(depth(patch._replace(hole_fraction=0.0)), cloudy)
+    # The patchy and uniform paths can round differently when compiled separately.
+    np.testing.assert_array_max_ulp(depth(patch._replace(hole_fraction=0.0)), cloudy, maxulp=1)
     np.testing.assert_allclose(depth(patch._replace(hole_fraction=1.0)), clear, rtol=2e-13)
     np.testing.assert_allclose(depth(patch._replace(hole_opacity_scale=1.0)), cloudy, rtol=2e-13)
 

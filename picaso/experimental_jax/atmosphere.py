@@ -60,11 +60,12 @@ def prepare_atmosphere(pressure_bar, temperature, mixing, species_mu, radius, ma
     # Recover thickness directly from the reciprocal increment to avoid
     # subtracting two nearly equal radii, especially in float32.
     thickness = increments / (inverse_radius[:-1] * inverse_radius[1:])
-    levels = jnp.arange(pressure.size)
-    # Legacy endpoint gravity and level thickness conventions for transmission.
-    used = ((levels >= anchor) & (levels < pressure.size - 1)) | ((levels <= anchor) & (levels > 0))
-    gravity = jnp.where(used, gravity_scale / radii**2, 0.0)
+    # Hydrostatic column mass needs gravity at both boundaries of every
+    # layer, including levels where the radius integration terminates.
+    gravity = gravity_scale / radii**2
     layer_gravity = 0.5 * (gravity[:-1] + gravity[1:])
+    # Retain the transmission convention for level thickness.
+    levels = jnp.arange(pressure.size)
     dz = jnp.where(levels <= anchor, jnp.pad(thickness, (1, 0)), jnp.pad(thickness, (0, 1)))
     dz = dz.at[0].set(dz[1])
     dz = dz.at[-1].set(dz[-2])

@@ -15,6 +15,27 @@ def float64():
 
 
 @pytest.fixture
+def numba_reference():
+    """Compare transfer solvers with the same endpoint gravity convention."""
+    from picaso import experimental as numba_rt
+
+    class FullGravityRadtran(numba_rt.Radtran):
+        def _setup_atmosphere(self, atm, planet):
+            super()._setup_atmosphere(atm, planet)
+            # Numba averages gravity before populating both endpoints.
+            # Rebuild its columns from its own completed level grid.
+            a = self.atmosphere
+            g = a.level_gravity
+            a.layer_gravity[:] = 0.5 * (g[:-1] + g[1:])
+            a.layer_colden[:] = np.diff(a.level_pressures_cgs) / a.layer_gravity
+            a.layer_columns[:] = a.layer_mixing_ratios * (
+                a.layer_colden / (a.layer_mubar * numba_rt.AMU_CGS)
+            )
+
+    return FullGravityRadtran
+
+
+@pytest.fixture
 def atmosphere():
     pressure = np.array([0.002, 0.011, 0.05, 0.2, 1.0])
     temperature = np.array([220., 240., 260., 300., 330.])

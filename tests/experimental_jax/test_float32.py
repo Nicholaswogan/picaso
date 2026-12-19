@@ -117,7 +117,7 @@ def test_float32_preserves_sub_ulp_layer_thickness():
 
 @pytest.mark.parametrize("reference", [1e-6, 0.012, 1.0])
 @pytest.mark.parametrize("dtype, tolerance", [(np.float32, 1e-6), (np.float64, 2e-14)])
-def test_isothermal_hydrostatic_radii(reference, dtype, tolerance):
+def test_isothermal_hydrostatic_structure(reference, dtype, tolerance):
     pressure = np.geomspace(1e-6, 1., 61).astype(dtype)
     radius, mass, temperature, mu = 2.55e9, 3.6e28, 800., 2.3
     prepared = jax.jit(prepare_atmosphere)(*(jnp.asarray(x, dtype=dtype) for x in (
@@ -132,6 +132,32 @@ def test_isothermal_hydrostatic_radii(reference, dtype, tolerance):
     expected_thickness /= inverse_radius[:-1] * inverse_radius[1:]
     np.testing.assert_allclose(prepared.radius, 1 / inverse_radius, rtol=tolerance)
     np.testing.assert_allclose(prepared.layer_dz, expected_thickness, rtol=tolerance)
+    # Both boundary gravities contribute even when the radius integration
+    # stops at that level. Use the analytic isothermal radii as a reference.
+    gravity = 6.67430e-8 * mass * inverse_radius**2
+    expected_column = np.diff(pressure) * 1e6 / (0.5 * (gravity[:-1] + gravity[1:]))
+    np.testing.assert_allclose(prepared.column_mass, expected_column, rtol=tolerance)
+
+
+def test_thin_atmosphere_column_mass_is_independent_of_radius_anchor():
+    # For this isothermal column gravity varies by less than 3 ppm.
+    # Specify the same physical atmosphere at each of its three levels.
+    pressure = np.array([0.999, 0.9995, 1.0])
+    radius, mass, temperature, mu = 6.3781e8, 5.972167867791379e27, 250., 28.
+    gm = 6.67430e-8 * mass
+    coefficient = 1.380649e-16 * temperature / (gm * mu * 1.66053906660e-24)
+    radii = 1 / (1 / radius + coefficient * np.log(pressure / pressure[-1]))
+    expected = np.diff(pressure) * 1e6 / (gm / radius**2)
+    columns = []
+    for reference, r in zip(pressure, radii):
+        prepared = prepare_atmosphere(
+            jnp.asarray(pressure), jnp.full(3, temperature), jnp.ones((1, 3)),
+            jnp.array([mu]), r, mass, reference,
+        )
+        np.testing.assert_allclose(prepared.column_mass, expected, rtol=3e-6)
+        columns.append(prepared.column_mass)
+    np.testing.assert_allclose(columns[0], columns[1], rtol=2e-14)
+    np.testing.assert_allclose(columns[0], columns[2], rtol=2e-14)
 
 
 def test_transit_with_no_finite_hydrostatic_solution(opacity_file):
