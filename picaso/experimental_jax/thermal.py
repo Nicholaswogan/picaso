@@ -176,14 +176,17 @@ def resident_thermal(tables, axes, species_mu, wavelength, pressure, temperature
                                                 radius, mass, reference)
     cloud, surface = prepare_scattering_grids(cloud, surface, wavelength, tile_size)
 
-    @partial(jax.checkpoint, static_argnums=(1,))
     def compute(start, width):
         tile_wavelength = lax.dynamic_slice_in_dim(wavelength, start, width)
         return thermal_tile(tables, axes, atmosphere, interpolation, tile_wavelength, pressure,
                             temperature, start, width, encoding, opacity_unroll, mask, cloud,
                             surface, hard_surface, start)
 
-    return map_wavelength_tiles(compute, wavelength.size, tile_size)
+    # Checkpoint across tiles to bound gradient storage. A single tile
+    # needs no loop or recomputation of the full thermal solve.
+    if wavelength.size == tile_size:
+        return compute(0, tile_size)
+    return map_wavelength_tiles(jax.checkpoint(compute, static_argnums=(1,)), wavelength.size, tile_size)
 
 
 @partial(jax.jit, static_argnames=("source", "species", "tile_size", "opacity_unroll", "hard_surface"))

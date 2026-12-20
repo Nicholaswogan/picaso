@@ -116,9 +116,9 @@ def test_patchy_thermal_batches_and_differentiates(opacity_file, atmosphere, the
     profile, planet = Atmosphere(*atmosphere), Planet(1., 1.)
     cloud = thermal_cloud._replace(hole_fraction=0.35, hole_opacity_scale=0.25)
 
-    def spectrum(temperature, surface, clouds=cloud):
+    def spectrum(temperature, surface, clouds=cloud, tile_size=3):
         return model.thermal_spectrum(profile._replace(temperatures=temperature), planet,
-                                      surface=surface, clouds=clouds, tile_size=3).flux
+                                      surface=surface, clouds=clouds, tile_size=tile_size).flux
 
     surface = Surface(True, 0.2)
     temperatures = jnp.stack((profile.temperatures, profile.temperatures + 5.0))
@@ -141,12 +141,18 @@ def test_patchy_thermal_batches_and_differentiates(opacity_file, atmosphere, the
     almost_clear = uniform._replace(opd=1e-12 * uniform.opd)
     np.testing.assert_allclose(spectrum(temperatures[0], surface, almost_clear), clear, rtol=1e-9)
 
-    def objective(temperature, reflectance):
-        return spectrum(temperature, Surface(True, reflectance)).sum()
+    def objective(temperature, reflectance, tile_size=3):
+        return spectrum(temperature, Surface(True, reflectance), tile_size=tile_size).sum()
 
     temperature = temperatures[0]
     direction = jnp.array([0.3, -0.2, 0.1, 0.5, 1.0])
-    grad_t, grad_s = jax.jit(jax.grad(objective, argnums=(0, 1)))(temperature, 0.2)
+    gradient = jax.jit(jax.grad(objective, argnums=(0, 1)), static_argnums=(2,))
+    grad_t, grad_s = gradient(temperature, 0.2, 3)
+    width = model.wavelength.size
+    np.testing.assert_allclose(spectrum(temperature, surface, tile_size=width), actual[0], rtol=1e-12)
+    single_t, single_s = gradient(temperature, 0.2, width)
+    np.testing.assert_allclose(single_t, grad_t, rtol=1e-11)
+    np.testing.assert_allclose(single_s, grad_s, rtol=1e-11)
     step = 1e-4
     numerical = (
         objective(temperature + step * direction, 0.2 + step)
