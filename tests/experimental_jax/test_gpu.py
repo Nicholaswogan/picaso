@@ -16,17 +16,18 @@ def gpu():
     return devices[0]
 
 
-def test_unbatched_line_only_gradients(gpu, opacity_file):
+@pytest.mark.parametrize("lines", [9, 19])
+def test_unbatched_line_only_gradients(gpu, opacity_file, lines):
     # Nine fully unrolled lines triggered an illegal CUDA access in the
-    # unbatched abundance gradient. Keep the original layer and tile shapes.
+    # unbatched abundance gradient. Also check two groups plus a remainder.
     names = "CO2 N2 H2O O2 O3 CH4 CO H2 NH3 Ar He SO2 NO NO2 C2H6 HCN H2S C2H2 HCl N2O".split()
     path = opacity_file("log10_uint16", wavelength_count=1024)
     with h5py.File(path, "r+") as file:
-        for name in names[1:9]:
+        for name in names[1:lines]:
             file.copy("molecular/CO2", "molecular/" + name)
         del file["continuum"]
         file.create_group("continuum")
-        for key, values in (("molecular_names", names[:9]), ("continuum_names", [])):
+        for key, values in (("molecular_names", names[:lines]), ("continuum_names", [])):
             del file["header/" + key]
             file.create_dataset("header/" + key, data=values, dtype=h5py.string_dtype())
 

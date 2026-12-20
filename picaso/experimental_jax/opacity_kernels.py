@@ -93,6 +93,15 @@ def _species_tile(table, index, start, width):
     return lax.dynamic_slice(table, offsets, (1, *grid, width))[0]
 
 
+def _accumulate_species(count, add, tau, unroll):
+    # For repeated groups, recompute each contribution in reverse mode
+    # instead of saving interpolation intermediates for every species.
+    # Leave a single unrolled group and any remainder free to fuse.
+    if count // unroll > 1:
+        add = jax.checkpoint(add, prevent_cse=False)
+    return lax.fori_loop(0, count, add, tau, unroll=min(unroll, count))
+
+
 def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, width, encoding,
                        opacity_unroll=1, mask=None):
     """Accumulate absorption into a vertical optical depth tile (layer, wavelength).
@@ -149,11 +158,9 @@ def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, widt
         # updates that can fault on CUDA when the loop is fully unrolled.
         amounts = factors.mixing if factors is not None else atmosphere.species_column
         molecular_amounts = amounts[axes.molecular_species]
-        tau = lax.fori_loop(0, molecular_count, add_molecular, tau,
-                            unroll=min(opacity_unroll, molecular_count))
+        tau = _accumulate_species(molecular_count, add_molecular, tau, opacity_unroll)
     if continuum_count:
-        tau = lax.fori_loop(0, continuum_count, add_continuum, tau,
-                            unroll=min(opacity_unroll, continuum_count))
+        tau = _accumulate_species(continuum_count, add_continuum, tau, opacity_unroll)
     return tau
 
 
