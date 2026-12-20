@@ -164,16 +164,48 @@ def test_reflected_direct_beam_resonance_has_finite_gradient():
     np.testing.assert_allclose(derivative, expected, rtol=2e-6)
 
 
-def test_reflected_geometry_matches_core_before_and_after_new_phase():
-    gauss, gweight, cheby, tweight = disco.get_angles_3d(4, 3)
+@pytest.mark.parametrize("nt", [2, 3, 8])
+def test_reflected_geometry_matches_core_before_and_after_new_phase(nt):
+    gauss, gweight, cheby, tweight = disco.get_angles_3d(4, nt)
     for angle in (0., 0.84, 1.7, 3.4, 5.9):
-        inc, view, cos_phase, *_ = disco.compute_disco(4, 3, gauss, cheby, angle)
-        geom = reflected_geometry(Phase(angle, 4, 3), np.float64)
+        inc, view, cos_phase, *_ = disco.compute_disco(4, nt, gauss, cheby, angle)
+        phase = Phase(angle, 4, nt)
+        geom = reflected_geometry(phase, np.float64, fold_latitudes=False)
         np.testing.assert_allclose(geom.incident, inc.ravel(), atol=2e-14)
         np.testing.assert_allclose(geom.viewing, view.ravel(), atol=2e-14)
         np.testing.assert_allclose(geom.cos_phase, cos_phase, atol=2e-14)
         np.testing.assert_allclose(geom.weights, (np.outer(gweight, tweight) * (1 + cos_phase) / (2 * np.pi)).ravel(),
                                    atol=2e-14)
+        folded = reflected_geometry(phase, np.float64)
+        count = (nt + 1) // 2
+        weights = np.asarray(geom.weights).reshape(4, nt)
+        expected = weights[:, :count].copy()
+        expected[:, :nt // 2] += weights[:, count:][:, ::-1]
+        np.testing.assert_allclose(folded.weights, expected.ravel(), rtol=2e-14)
+        np.testing.assert_allclose(folded.incident, inc[:, :count].ravel(), atol=2e-14)
+        np.testing.assert_allclose(folded.viewing, view[:, :count].ravel(), atol=2e-14)
+
+
+@pytest.mark.parametrize("nt", [3, 8])
+def test_reflected_spectrum_and_gradients_match_full_grid(optical_inputs, nt):
+    gas, rayleigh, opd, w0, g0 = map(jnp.asarray, optical_inputs)
+    settings = ReflectedSettings()
+
+    def evaluate(fold):
+        def objective(angle, cloud_depth):
+            geometry = reflected_geometry(Phase(angle, 8, nt), gas.dtype, fold_latitudes=fold)
+            optics = reflected_optics(gas, rayleigh, cloud_depth, w0, g0, settings.delta_eddington)
+            spectrum = solve_reflected_tile(*optics, 0.3, geometry, settings, angle_group=4)
+            return spectrum.sum(), spectrum
+
+        angles = jnp.array([0., 0.8, 2.8, 3.6, 5.9])
+        solve = jax.value_and_grad(objective, argnums=(0, 1), has_aux=True)
+        (_, spectra), (phase_grad, cloud_grad) = jax.jit(jax.vmap(solve, in_axes=(0, None)))(angles, opd)
+        return spectra, phase_grad, cloud_grad
+
+    for actual, expected in zip(evaluate(True), evaluate(False)):
+        assert np.isfinite(actual).all() and np.any(expected != 0)
+        np.testing.assert_allclose(actual, expected, rtol=2e-11, atol=2e-13)
 
 
 def test_reflected_patchy_streaming_batching_and_gradients(opacity_file, atmosphere):
@@ -197,7 +229,7 @@ def test_reflected_patchy_streaming_batching_and_gradients(opacity_file, atmosph
     resident, streamed = models
     actual = albedo(resident, patchy)
     np.testing.assert_allclose(actual, albedo(streamed, patchy), rtol=2e-12)
-    # The cap of four pads the final group of this 15-ray quadrature.
+    # The cap of four pads the final group of the ten retained rays.
     np.testing.assert_allclose(actual, albedo(streamed, patchy, angle_group=4), rtol=2e-12)
     thin = cloud._replace(opd=cloud.opd * .2)
     np.testing.assert_allclose(actual, .65 * albedo(resident, cloud) + .35 * albedo(resident, thin), rtol=2e-12)

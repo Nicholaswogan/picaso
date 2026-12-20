@@ -26,7 +26,9 @@ class Phase:
         Orbital phase angle in radians in [0, 2*pi]. Zero is full phase.
         The default is zero.
     num_gangle, num_tangle : int, optional
-        Number of Gaussian and Chebyshev nodes. Both default to eight.
+        Number of Gaussian and Chebyshev nodes on the full grid. Both
+        default to eight. Mirrored latitudes share one intensity solve,
+        so the solver evaluates num_gangle * ceil(num_tangle / 2) rays.
         Use a fixed quadrature when batching or differentiating phases.
 
     Notes
@@ -60,22 +62,29 @@ class ReflectedGeometry(NamedTuple):
 
 
 @lru_cache(maxsize=32)
-def _quadrature(num_gangle, num_tangle):
+def _quadrature(num_gangle, num_tangle, fold_latitudes):
     gangle, gweight = np.polynomial.legendre.leggauss(num_gangle)
-    colatitude = np.pi * np.arange(1, num_tangle + 1) / (num_tangle + 1)
+    # Keep the original node spacing. Both direction cosines depend on
+    # colatitude only through its sine, which is equal at theta and pi-theta.
+    count = (num_tangle + 1) // 2 if fold_latitudes else num_tangle
+    colatitude = np.pi * np.arange(1, count + 1) / (num_tangle + 1)
     sin_latitude_factor = np.sin(colatitude)
     tweight = np.pi / (num_tangle + 1) * sin_latitude_factor**2
+    if fold_latitudes:
+        # For odd orders the last retained node is the unpaired equator.
+        tweight[:num_tangle // 2] *= 2
     return gangle, gweight, sin_latitude_factor, tweight
 
 
-def reflected_geometry(phase, dtype):
+def reflected_geometry(phase, dtype, *, fold_latitudes=True):
+    """Build 1D disk rays, optionally retaining the full grid for comparison."""
     if phase is None:
         nodes = jnp.asarray(_DISK_NODES, dtype=dtype)
         mu = jnp.sqrt(1.0 - nodes**2)
         return ReflectedGeometry(mu, mu, 2.0 * jnp.asarray(_DISK_WEIGHTS, dtype=dtype),
                                  jnp.asarray(1.0, dtype=dtype))
     nodes, gweight, latitude, tweight = (
-        jnp.asarray(x, dtype=dtype) for x in _quadrature(phase.num_gangle, phase.num_tangle)
+        jnp.asarray(x, dtype=dtype) for x in _quadrature(phase.num_gangle, phase.num_tangle, fold_latitudes)
     )
     angle = jnp.minimum(phase.angle, 2.0 * pi - phase.angle)
     half_cos = jnp.where(angle == pi, 0.0, jnp.cos(0.5 * angle))

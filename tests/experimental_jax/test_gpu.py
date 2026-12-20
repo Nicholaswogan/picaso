@@ -124,7 +124,7 @@ def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu, angle_gr
     cloud = Clouds(np.array([0.65, 1.7]), np.sqrt(levels[:-1] * levels[1:]), opd,
                    np.full_like(opd, 0.7), np.full_like(opd, 0.5))
 
-    # Fifteen rays leave one padded ray with a cap of four.
+    # Ten retained rays leave two padded rays with a cap of four.
     def spectrum(rt, angle):
         return rt.reflected_spectrum(
             profile, planet, phase=Phase(angle, 5, 3),
