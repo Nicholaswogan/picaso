@@ -1,3 +1,4 @@
+import h5py
 import numpy as np
 import pytest
 
@@ -13,6 +14,37 @@ def gpu():
     except RuntimeError as exc:
         pytest.skip(f"JAX GPU backend unavailable: {exc}")
     return devices[0]
+
+
+def test_unbatched_line_only_gradients(gpu, opacity_file):
+    # Nine fully unrolled lines triggered an illegal CUDA access in the
+    # unbatched abundance gradient. Keep the original layer and tile shapes.
+    names = "CO2 N2 H2O O2 O3 CH4 CO H2 NH3 Ar He SO2 NO NO2 C2H6 HCN H2S C2H2 HCl N2O".split()
+    path = opacity_file("log10_uint16", wavelength_count=1024)
+    with h5py.File(path, "r+") as file:
+        for name in names[1:9]:
+            file.copy("molecular/CO2", "molecular/" + name)
+        del file["continuum"]
+        file.create_group("continuum")
+        for key, values in (("molecular_names", names[:9]), ("continuum_names", [])):
+            del file["header/" + key]
+            file.create_dataset("header/" + key, data=values, dtype=h5py.string_dtype())
+
+    model = Radtran(path, names, np.linspace(20., 40., 20), device="gpu", precision="float32")
+
+    def loss(t, x):
+        profile = Atmosphere(np.geomspace(1e-6, 1., 61), t, jax.numpy.broadcast_to(x[:, None], (20, 61)))
+        depth = model.transmission_spectrum(profile, Planet(1., 1.), star=Star(1.), tile_size=512)[1]
+        return jax.numpy.mean(depth**2)
+
+    t = np.linspace(215., 305., 61, dtype=np.float32)
+    x = np.linspace(0.1, 1., 20, dtype=np.float32)
+    grad = jax.value_and_grad(loss, argnums=(0, 1))
+    actual = jax.jit(grad)(t, x)
+    expected = jax.jit(jax.vmap(grad))(t[None, :], x[None, :])
+    for value, batch in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        assert value.device == gpu and np.isfinite(value).all() and np.any(value != 0)
+        np.testing.assert_allclose(value, batch[0], atol=1e-5 * np.max(np.abs(batch)), rtol=0)
 
 
 @pytest.mark.parametrize("precision,tile_size", [("float64", 3), ("float32", "recommended")])

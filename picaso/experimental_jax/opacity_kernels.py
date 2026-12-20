@@ -113,13 +113,12 @@ def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, widt
         log_sigma = _log_interpolated(
             (1.0 - wt[:, None]) * at_t0 + wt[:, None] * at_t1, molecular_encoding, i,
         )
-        species = axes.molecular_species[i]
         if mask is not None:
-            log_sigma = jnp.where(mask.line[species], log_sigma, -jnp.inf)
+            log_sigma = jnp.where(mask.line[axes.molecular_species[i]], log_sigma, -jnp.inf)
         if factors is not None:
             # Combine exponents before exp, preserving the linear abundance factor.
-            return tau + jnp.exp(log_sigma + factors.log_column[:, None]) * factors.mixing[species][:, None]
-        return tau + jnp.exp(log_sigma) * atmosphere.species_column[species][:, None]
+            log_sigma = log_sigma + factors.log_column[:, None]
+        return tau + jnp.exp(log_sigma) * molecular_amounts[i, :, None]
 
     def add_continuum(i, tau):
         (left, right), weight = continuum_interp
@@ -146,6 +145,10 @@ def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, widt
     molecular_count = tables.molecular.shape[0]
     continuum_count = tables.continuum.shape[0]
     if molecular_count:
+        # Gather once so reverse mode avoids a chain of dynamic species
+        # updates that can fault on CUDA when the loop is fully unrolled.
+        amounts = factors.mixing if factors is not None else atmosphere.species_column
+        molecular_amounts = amounts[axes.molecular_species]
         tau = lax.fori_loop(0, molecular_count, add_molecular, tau,
                             unroll=min(opacity_unroll, molecular_count))
     if continuum_count:
