@@ -564,10 +564,13 @@ class Radtran:
             single-spectrum latency when memory permits. Keep this argument
             static when using JAX transformations.
         angle_group : int, optional
-            Maximum number of disk quadrature rays solved together. The
-            default is 1. Larger groups can improve GPU throughput and
-            increase temporary memory use. Try 5 for the standard full-phase
-            quadrature. Reduce the group or tile size if GPU memory is tight.
+            Maximum number of disk quadrature rays solved together. Grouping
+            changes how rays are batched and preserves the quadrature.
+            The default of 1 keeps temporary memory low. On GPU, try 5 for
+            the five-ray full-phase rule (phase=None) or 4 for the default
+            8 by 8 Phase grid. If larger groups use too much memory, try
+            reducing tile_size while keeping the group size fixed. Benchmark
+            with your actual batch size and include gradients if needed.
             Keep this argument static when using JAX transformations.
         exclude_mol : str, list, tuple, set, dict, or None, optional
             Opacity contributions to omit. See `transmission_spectrum`.
