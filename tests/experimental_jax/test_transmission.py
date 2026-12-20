@@ -74,6 +74,36 @@ def test_tiles_batch_and_gradients_through_spectrum(opacity_file, atmosphere, st
                                rtol=1e-13)
 
 
+def test_species_loops_match_full_grid_and_gradients(opacity_file, atmosphere):
+    # Give both loops multiple distinct tables. The tiled calculation
+    # has two dynamic slices and one shorter, statically positioned tail.
+    filename = opacity_file("log10_uint16")
+    with h5py.File(filename, "r+") as file:
+        file.copy("molecular/CO2", "molecular/N2")
+        nitrogen = file["molecular/N2"]
+        nitrogen[:] = nitrogen[...][..., ::-1]
+        nitrogen.attrs["y_min"] -= 2.
+        nitrogen.attrs["y_max"] -= 2.
+
+    pressure, temperature, mixing = atmosphere
+
+    def evaluate(unroll, width):
+        model = Radtran(filename, ["N2", "CO2"], cpu_opacity_unroll=unroll)
+
+        def objective(t, x):
+            depth = _spectrum(model, pressure, t, x, tile_size=width)
+            return jnp.mean(depth**2), depth
+
+        (_, spectrum), gradients = jax.jit(jax.value_and_grad(
+            objective, argnums=(0, 1), has_aux=True,
+        ))(temperature, mixing)
+        return spectrum, *gradients
+
+    for actual, reference in zip(evaluate(1, 3), evaluate("full", 7)):
+        assert np.isfinite(actual).all() and np.any(reference != 0)
+        np.testing.assert_allclose(actual, reference, rtol=2e-11, atol=1e-24)
+
+
 def test_spectrum_requires_mixing_ratio_rows_in_solver_species_order(opacity_file, atmosphere):
     model = Radtran(opacity_file(), ["N2", "CO2"], [28., 44.])
     pressure, temperature, mixing = atmosphere

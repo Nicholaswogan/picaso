@@ -85,6 +85,14 @@ def rayleigh_tau(tables, atmosphere, start, width, mask=None):
     return rayleigh_columns.T @ rayleigh
 
 
+def _species_tile(table, index, start, width):
+    # Slice both axes at once. Indexing the species first can make reverse
+    # mode save a full spectrum for every iteration of the species loop.
+    grid = table.shape[1:-1]
+    offsets = (index,) + (0,) * len(grid) + (start,)
+    return lax.dynamic_slice(table, offsets, (1, *grid, width))[0]
+
+
 def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, width, encoding,
                        opacity_unroll=1, mask=None):
     """Accumulate absorption into a vertical optical depth tile (layer, wavelength).
@@ -98,7 +106,7 @@ def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, widt
 
     def add_molecular(i, tau):
         rows, wp, wt = molecular_interp
-        table = lax.dynamic_slice_in_dim(tables.molecular[i], start, width, axis=-1)
+        table = _species_tile(tables.molecular, i, start, width)
         table = table.reshape(-1, width)
         at_t0 = (1.0 - wp[:, None]) * table[rows[0, 0]] + wp[:, None] * table[rows[1, 0]]
         at_t1 = (1.0 - wp[:, None]) * table[rows[0, 1]] + wp[:, None] * table[rows[1, 1]]
@@ -115,7 +123,7 @@ def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, widt
 
     def add_continuum(i, tau):
         (left, right), weight = continuum_interp
-        table = lax.dynamic_slice_in_dim(tables.continuum[i], start, width, axis=-1)
+        table = _species_tile(tables.continuum, i, start, width)
         log_sigma = _log_interpolated(
             (1.0 - weight[:, None]) * table[left] + weight[:, None] * table[right], continuum_encoding, i,
         )
