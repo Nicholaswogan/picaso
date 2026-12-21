@@ -45,9 +45,9 @@ def _two_stream_coefficients(gamma, ep, em, source_up, source_down, top, bottom,
     return solution[::2] + solution[1::2], solution[::2] - solution[1::2]
 
 
-def _source_step(flux, tau, growth, eigenvalue, positive, negative, source, change, mu, path_fraction):
-    """Integrate the upward source function over some fraction of one layer."""
-    x = path_fraction * (tau / mu)
+def _source_step(flux, tau, growth, eigenvalue, positive, negative, source, change, mu):
+    """Propagate upward from the lower to the upper boundary of one layer."""
+    x = tau / mu
     transmission = jnp.exp(-x)
     absorbed = -jnp.expm1(-x)
     # [1 - (1+x) exp(-x)] / x, including its transparent-layer limit.
@@ -55,7 +55,7 @@ def _source_step(flux, tau, growth, eigenvalue, positive, negative, source, chan
     xs = jnp.where(small, x, 0.0)
     linear = jnp.where(small, xs * (0.5 + xs * (-1.0 / 3.0 + xs * (1.0 / 8.0 - xs / 30.0))),
                        absorbed / jnp.where(small, 1.0, x) - transmission)
-    thermal = source * absorbed + change * ((1.0 - path_fraction) * absorbed + path_fraction * linear)
+    thermal = source * absorbed + change * linear
 
     # Use the same capped exponent in propagation and integration. When
     # lambda*mu is one the positive-mode integral has a finite limit.
@@ -69,15 +69,13 @@ def _source_step(flux, tau, growth, eigenvalue, positive, negative, source, chan
         small, x * (1.0 + zs * (0.5 + zs * (1.0 / 6.0 + zs / 24.0))),
         jnp.expm1(z) / jnp.where(small, 1.0, mode),
     )
-    remaining = (1.0 - path_fraction) * growth
-    negative_factor = jnp.exp(-remaining) * -jnp.expm1(-path_fraction * growth - x) / (eigenvalue * mu + 1.0)
-    return (flux * transmission + positive * jnp.exp(remaining) * positive_factor
-            + negative * negative_factor + thermal)
+    negative_factor = -jnp.expm1(-growth - x) / (eigenvalue * mu + 1.0)
+    return flux * transmission + positive * positive_factor + negative * negative_factor + thermal
 
 
 def solve_thermal_tile(wavelength, pressure, temperature, tau, albedo, asymmetry, reflectance,
                        hard_surface):
-    """Return disk-integrated thermal flux for optical properties in layer order."""
+    """Return disk-integrated upward thermal flux at the top of the atmosphere."""
     # Combine the wavelength prefactor and the Wien exponential before exp
     # so a representable short-wavelength flux survives in float32.
     exponent = _PLANCK_EXPONENT / (temperature[:, None] * wavelength)
@@ -123,10 +121,9 @@ def solve_thermal_tile(wavelength, pressure, temperature, tau, albedo, asymmetry
     # retaining them for every layer, wavelength, and batch member.
     @partial(jax.checkpoint, prevent_cse=False)
     def propagate(flux, layer):
-        return _source_step(flux, *layer, mu, 1.0), None
+        return _source_step(flux, *layer, mu), None
 
-    flux, _ = lax.scan(propagate, boundary, tuple(value[1:] for value in layer_inputs), reverse=True)
-    top_flux = _source_step(flux, *(value[0] for value in layer_inputs), mu, 0.5)
+    top_flux, _ = lax.scan(propagate, boundary, layer_inputs, reverse=True)
     return (weights @ top_flux) * (2.0 * jnp.pi * _FLUX_UNIT)
 
 

@@ -34,10 +34,10 @@ establishing the single-core baseline, using the same numerical kernels.
 1. Establish the CPU and GPU baseline with the existing JAX reader and
    fixtures. Keep the standalone Numba package available for comparisons.
    Core PICASO uses its own solver dispatch.
-2. Move JAX thermal emission from the top layer midpoint to the top
-   level, following PICASO #443. Check a pure absorption solution and
-   the core top-level spectrum for both lower boundary conditions.
-   Replace the temporary midpoint comparison when that change lands.
+2. Report JAX thermal emission at the top level, following PICASO #443.
+   Check the pure absorption solution and its temperature derivative,
+   and compare both lower boundary conditions with core PICASO. The
+   experimental Numba solver still reports the top layer midpoint.
 3. Adopt the resampled HDF5 schema in `picaso/opacity_hdf5.py`. Update the
    fixtures and both resident and streamed reads together. Check version
    2.0, use `log10_min` and `log10_max` for uint16 tables, and consume
