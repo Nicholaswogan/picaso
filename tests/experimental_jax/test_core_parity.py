@@ -33,7 +33,7 @@ def test_transit_kernel_matches_core_at_matched_geometry_and_opacity():
 
 
 @pytest.mark.parametrize("hard_surface", [False, True], ids=["deep_atmosphere", "hard_surface"])
-def test_thermal_kernel_matches_core_at_matched_optical_inputs(hard_surface):
+def test_thermal_kernel_matches_core_at_top_layer_midpoint(hard_surface):
     wavelength = np.array([0.8, 1.0, 1.7, 2.4, 4.0])
     pressure = np.array([0.01, 0.05, 0.2, 0.8])  # bar
     temperature = np.array([630.0, 700.0, 770.0, 910.0])
@@ -52,12 +52,15 @@ def test_thermal_kernel_matches_core_at_matched_optical_inputs(hard_surface):
     gangle, gweight, tangle, tweight = disco.get_angles_1d(5)
     _, viewing_cosine, *_ = disco.compute_disco(gangle.size, tangle.size, gangle, tangle, 0.0)
     wavenumber = 1e4 / wavelength
-    flux_by_angle, _ = fluxes.get_thermal_1d(
+    # Core now reports the top level (PICASO #443). The experimental
+    # solvers still return the upward flux halfway through the top layer.
+    _, (_, _, _, upward_midpoints) = fluxes.get_thermal_1d(
         pressure.size, wavenumber, wavelength.size, gangle.size, tangle.size,
         temperature, tau, albedo, asymmetry, pressure * 1e6, viewing_cosine,
-        reflectance, hard_surface, np.zeros_like(wavenumber), calc_type=0,
+        reflectance, hard_surface, np.zeros_like(wavenumber),
+        integrated_energy=False, get_lvl_flux=True,
     )
-    expected = disco.compress_thermal(wavelength.size, flux_by_angle, gweight, tweight)
+    expected = disco.compress_thermal(wavelength.size, upward_midpoints[:, :, 0, :], gweight, tweight)
     actual = jax.jit(solve_thermal_tile, static_argnames="hard_surface")(
         wavelength, pressure, temperature, tau, albedo, asymmetry, reflectance, hard_surface,
     )

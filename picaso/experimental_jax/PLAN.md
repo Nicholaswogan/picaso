@@ -7,10 +7,10 @@ Build a standalone, differentiable 1D radiative-transfer solver in
 API, opacity access, batching, differentiation, and memory design before
 porting thermal emission and reflected light.
 
-Use the merged experimental Numba solver on `big_memory_fix` as the design
-reference for the opacity formats, atmosphere preparation, numerical solvers,
-and memory behavior. The JAX implementation is intended to replace that
-experimental path once it reaches parity and meets the performance goals.
+Use the experimental Numba solver as a reference for atmosphere preparation,
+numerical solvers, and memory behavior. The JAX implementation is intended
+to replace that experimental path once it reaches parity and meets the
+performance goals.
 The long-term plan is to remove `picaso/experimental/` after the transition.
 During development both implementations can be run side by side.
 The first phase covers 1D spectra, including reflected light, Raman scattering,
@@ -28,6 +28,28 @@ spectra independent of the main PICASO reference-data directory.
 
 Wavelength parallelism on multiple CPU cores is desirable. Evaluate it after
 establishing the single-core baseline, using the same numerical kernels.
+
+## Integration on experimental_jax_v2
+
+1. Establish the CPU and GPU baseline with the existing JAX reader and
+   fixtures. Keep the standalone Numba package available for comparisons.
+   Core PICASO uses its own solver dispatch.
+2. Move JAX thermal emission from the top layer midpoint to the top
+   level, following PICASO #443. Check a pure absorption solution and
+   the core top-level spectrum for both lower boundary conditions.
+   Replace the temporary midpoint comparison when that change lands.
+3. Adopt the resampled HDF5 schema in `picaso/opacity_hdf5.py`. Update the
+   fixtures and both resident and streamed reads together. Check version
+   2.0, use `log10_min` and `log10_max` for uint16 tables, and consume
+   binary coefficients directly in cm⁵. Check single-absorber cross
+   sections in cm² and the electron-dependent hydrogen processes.
+4. Interpolate log opacity in inverse temperature for both molecules
+   and continua, with log pressure for molecules. Test knots, boundaries,
+   and off-grid values and gradients. Compare spectra on matched grids,
+   accounting for the opposite spectral ordering in core PICASO.
+5. Validate transmission, thermal emission, and reflected light with
+   analytic cases and core PICASO before further performance tuning.
+   Keep large opacity files and machine-specific benchmarks local.
 
 ## Contribution boundaries
 
@@ -135,9 +157,10 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
 
 ### Opacity access, tiling, and precision
 
-- Accept the current experimental HDF5 formats, including axis units,
-  wavelength grids, correlated-k bin edges, and quantization metadata. Keep
-  file access, caching, and device placement outside the numerical kernel.
+- Use discrete wavelength samples for resampled opacities. For future
+  correlated-k tables, require explicit bin edges and quadrature points
+  and weights. Keep file access, caching, and device placement outside
+  the numerical kernel.
 - Use wavelength tiles from the first CPU implementation. A resident caller
   slices the table and a streamed caller reads a tile into the same array
   layout. Keep compiled tile shapes stable with padding and a mask for the

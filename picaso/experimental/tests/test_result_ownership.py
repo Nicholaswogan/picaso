@@ -106,7 +106,10 @@ def test_bundle_spectrum_owns_arrays(opacity_file, monkeypatch, calculation):
         }))
         bundle.inputs["planet"].update(radius=(10.0 + offset) * R_EARTH_CGS, mass=100.0 * M_EARTH_CGS)
         bundle.surface_reflect(0.2 + 0.4 * offset, opacity.wno)
-        return bundle.spectrum(opacity, calculation=calculation)
+        return interface.picaso(
+            bundle, opacity, dimension="1d", calculation=calculation,
+            full_output=False, plot_opacity=False, as_dict=True,
+        )
 
     first = run(0)
     fields = {"wavenumber", adapter_key}

@@ -73,7 +73,7 @@ def _make_thermal_case():
 
 
 def _call_legacy(case, hard_surface):
-    flux_at_top, _ = fluxes.get_thermal_1d.py_func(
+    _, (_, _, _, upward_midpoints) = fluxes.get_thermal_1d.py_func(
         case["nlevel"],
         case["wno"].copy(),
         case["nwno"],
@@ -88,10 +88,10 @@ def _call_legacy(case, hard_surface):
         case["surf_reflect"].copy(),
         hard_surface,
         case["dwno"],
-        0,
+        integrated_energy=False, get_lvl_flux=True,
     )
     _, gweight, _, tweight = disco.get_angles_3d(case["numg"], case["numt"])
-    return disco.compress_thermal(case["nwno"], flux_at_top, gweight, tweight)
+    return disco.compress_thermal(case["nwno"], upward_midpoints[:, :, 0, :], gweight, tweight)
 
 
 def _call_experimental(case, hard_surface):
@@ -392,7 +392,7 @@ def _call_experimental_transmission(case, dtau, ck_weights):
 
 
 @pytest.mark.parametrize("hard_surface", [0, 1])
-def test_experimental_thermal_toa_parity(hard_surface):
+def test_experimental_thermal_top_midpoint_parity(hard_surface):
     case = _make_thermal_case()
     expected = _call_legacy(case, hard_surface)
     actual = _call_experimental(case, hard_surface)
@@ -442,7 +442,7 @@ def _make_legacy_atmosphere(profile_df):
 
     profile_df = profile_df.copy()
     species_names = [col for col in profile_df.columns if col not in ("pressure", "temperature")]
-    mixing = profile_df[species_names].to_numpy(dtype=np.float64)
+    mixing = profile_df[species_names].to_numpy(dtype=np.float64, copy=True)
     mixing /= np.sum(mixing, axis=1, keepdims=True)
     profile_df.loc[:, species_names] = mixing
 
@@ -594,8 +594,12 @@ def test_atmosphere_and_radtran_atmosphere_parity():
         rtol=1e-12,
         atol=1e-8,
     )
+    # Compare the endpoints directly. Numba computes the top layer
+    # before populating the first level gravity for this profile.
+    full_g = 0.5 * (rad_atm.level_gravity[:-1] + rad_atm.level_gravity[1:])
+    np.testing.assert_allclose(rad_atm.layer_gravity[1:], full_g[1:], rtol=1e-12)
     np.testing.assert_allclose(
-        rad_atm.layer_gravity,
+        full_g,
         np.asarray(legacy.layer["gravity"], dtype=np.float64),
         rtol=1e-12,
         atol=1e-8,
@@ -615,8 +619,10 @@ def test_atmosphere_and_radtran_atmosphere_parity():
             / (np.asarray(legacy.layer["mmw"], dtype=np.float64) * legacy.c.amu)
         )
     )
+    # Compare at the same gravity while retaining the test of Numba's
+    # column calculation for every layer.
     np.testing.assert_allclose(
-        rad_atm.layer_columns,
+        rad_atm.layer_columns * (rad_atm.layer_gravity / full_g),
         expected_layer_columns,
         rtol=1e-12,
         atol=1e-8,

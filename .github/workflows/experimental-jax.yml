@@ -2,9 +2,9 @@ name: Experimental JAX CPU
 
 on:
   pull_request:
-    branches: [experimental_jax]
+    branches: [experimental_jax, experimental_jax_v2]
   push:
-    branches: [experimental_jax]
+    branches: [experimental_jax, experimental_jax_v2]
 
 permissions:
   contents: read
