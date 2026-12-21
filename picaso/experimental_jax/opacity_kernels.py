@@ -29,13 +29,20 @@ def map_wavelength_tiles(compute, wavelength_count, tile_size):
     return spectrum
 
 
-def _bracket(grid, values):
+def _bracket(grid, values, *, inverse=False):
     if grid.size == 1:
         index = jnp.zeros(values.shape, dtype=jnp.int32)
         return index, index, jnp.zeros_like(values)
     right = jnp.clip(jnp.searchsorted(grid, values, side="right"), 1, grid.size - 1)
     left = right - 1
-    weight = jnp.clip((values - grid[left]) / (grid[right] - grid[left]), 0.0, 1.0)
+    low, high = grid[left], grid[right]
+    # Use the selected interval's full derivative at a knot. jnp.clip
+    # would halve it at equality. Outside the table the slope is zero.
+    x = jnp.where(values < low, low, jnp.where(values > high, high, values))
+    weight = (x - low) / (high - low)
+    if inverse:
+        # (1/x - 1/low) / (1/high - 1/low), avoiding reciprocal differences.
+        weight = weight * (high / x)
     return left, right, weight
 
 
@@ -59,12 +66,12 @@ def prepare_interpolation(axes, atmosphere):
     molecular, continuum = None, None
     if axes.molecular_species.size:
         p0, p1, wp = _bracket(axes.pressure_log10, jnp.log10(atmosphere.layer_pressure * 1e-6))
-        t0, t1, wt = _bracket(axes.temperature, atmosphere.layer_temperature)
+        t0, t1, wt = _bracket(axes.temperature, atmosphere.layer_temperature, inverse=True)
         rows = (jnp.stack((p0, p1))[:, None, :] * axes.temperature.size
                 + jnp.stack((t0, t1))[None, :, :])
         molecular = rows, wp, wt
     if axes.continuum_primary.size:
-        t0, t1, wt = _bracket(axes.continuum_temperature, atmosphere.layer_temperature)
+        t0, t1, wt = _bracket(axes.continuum_temperature, atmosphere.layer_temperature, inverse=True)
         continuum = jnp.stack((t0, t1)), wt
     return molecular, continuum
 

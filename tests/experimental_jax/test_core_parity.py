@@ -4,8 +4,9 @@ import pytest
 jax = pytest.importorskip("jax")
 
 from picaso import disco, fluxes
-from picaso.experimental_jax import Atmosphere, Clouds, Planet, Radtran, Surface
-from picaso.experimental_jax.atmosphere import PreparedAtmosphere
+from picaso.opacity_hdf5 import OpacityFile
+from picaso.experimental_jax import Atmosphere, Clouds, Planet, Radtran, Star, Surface
+from picaso.experimental_jax.atmosphere import PreparedAtmosphere, prepare_atmosphere
 from picaso.experimental_jax.thermal import solve_thermal_tile
 from picaso.experimental_jax.transmission import prepare_geometry, solve_tile
 
@@ -102,3 +103,36 @@ def test_cloud_thermal_spectrum_matches_core(opacity_file, atmosphere, patchy):
     assert actual.fpfs is None
     np.testing.assert_array_equal(actual.wavelength, wave)
     np.testing.assert_allclose(actual.flux, expected, rtol=2e-11)
+
+
+@pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
+@pytest.mark.parametrize("mode", ["resident", "streamed"])
+def test_transit_matches_core_with_interpolated_opacities(opacity_file, atmosphere, storage, mode):
+    path = opacity_file(storage)
+    pressure, temperature, mixing = atmosphere
+    weights = np.array([28., 44.])
+    model = Radtran(path, ["N2", "CO2"], weights, opacity_mode=mode)
+    result = model.transmission_spectrum(
+        Atmosphere(*atmosphere), Planet(1., 1.), star=Star(1.), tile_size=3,
+        exclude_mol=dict.fromkeys(model.species, "rayleigh"),
+    )
+
+    # Hold the geometry fixed and independently interpolate and sum the
+    # line, binary and single-absorber terms in core's wavenumber order.
+    column = prepare_atmosphere(pressure, temperature, mixing, weights, 6.3781e8, 5.972167867791379e27, 1.)
+    t = np.asarray(column.layer_temperature)
+    p = np.asarray(column.layer_pressure) * 1e-6
+    with OpacityFile(path) as core:
+        np.testing.assert_array_equal(result.wavelength, core.wave[::-1])
+        lines = core.lookup("molecular", ["CO2"], t, p)
+        continuum = core.lookup("continuum", ["N2N2", "N2-xs"], t)
+    n2 = np.asarray(column.species_density[0])[:, None]
+    tau = lines["CO2"] * np.asarray(column.species_column[1])[:, None]
+    tau += (continuum["N2-xs"] + n2 * continuum["N2N2"]) * n2 * np.asarray(column.layer_dz)[:, None]
+    # Both drivers use the outer level's P/T for the chord density.
+    expected = fluxes.get_transit_1d(
+        np.asarray(column.radius), np.asarray(column.level_dz), pressure.size, tau.shape[1],
+        6.957e10, np.asarray(column.layer_mubar), 1.380649e-16, 1.66053906660e-24,
+        pressure[:-1] * 1e6, temperature[:-1], np.asarray(column.column_mass), tau,
+    )
+    np.testing.assert_allclose(result.transit_depth, expected[::-1], rtol=2e-13)

@@ -7,12 +7,20 @@ from picaso import experimental as numba_rt
 from picaso.experimental_jax import Atmosphere, Clouds, Planet, Radtran, Star
 
 
+@pytest.fixture
+def matched_atmosphere(atmosphere):
+    # Numba interpolates in kelvin. Isolate transfer and geometry at a
+    # shared temperature knot for molecular and continuum absorption.
+    pressure, temperature, mixing = atmosphere
+    return pressure, np.full_like(temperature, 180.), mixing
+
+
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
 @pytest.mark.parametrize("reference", [0.03, 1.0])
-def test_transit_matches_experimental(numba_reference, opacity_file, atmosphere, storage, reference, mode):
+def test_transit_matches_experimental(numba_reference, opacity_file, matched_atmosphere, storage, reference, mode):
     filename = opacity_file(storage)
-    pressure, temperature, mixing = atmosphere
+    pressure, temperature, mixing = matched_atmosphere
     species = ["N2", "CO2"]
     weights = np.array([28.0, 44.0])
     planet = numba_rt.Planet(1.1, 1.3)
@@ -35,15 +43,14 @@ def test_transit_matches_experimental(numba_reference, opacity_file, atmosphere,
         tile_size=4,
     )
     np.testing.assert_array_equal(wavelength, expected.wavelength_um)
-    # The Numba solver uses an Euler step in radius. This coarse fixture
-    # differs by up to 0.0018 ppm with reciprocal-radius integration.
+    # Allow for the Numba Euler step and JAX reciprocal-radius integration.
     np.testing.assert_allclose(depth, expected.rprs2, rtol=0, atol=2e-9)
 
 
 @pytest.mark.parametrize("fraction,scale", [(None, None), (0.4, 0.), (0.4, 0.35)])
-def test_cloudy_transit_matches_experimental(numba_reference, opacity_file, atmosphere, fraction, scale):
+def test_cloudy_transit_matches_experimental(numba_reference, opacity_file, matched_atmosphere, fraction, scale):
     filename = opacity_file("log10_uint16")
-    pressure, temperature, mixing = atmosphere
+    pressure, temperature, mixing = matched_atmosphere
     species = ["N2", "CO2"]
     weights = np.array([28.0, 44.0])
     wave = np.array([0.8, 1.2, 1.9])
@@ -64,9 +71,9 @@ def test_cloudy_transit_matches_experimental(numba_reference, opacity_file, atmo
 
     model = Radtran(filename, species, weights)
     clouds = Clouds(wave, layers, opd, w0, g0, hole_fraction=fraction, hole_opacity_scale=scale)
-    wavelength, depth = model.transmission_spectrum(Atmosphere(*atmosphere), Planet(1.1, 1.3), star=Star(0.95),
-                                       clouds=clouds, tile_size=3)
+    wavelength, depth = model.transmission_spectrum(
+        Atmosphere(*matched_atmosphere), Planet(1.1, 1.3), star=Star(0.95), clouds=clouds, tile_size=3,
+    )
     np.testing.assert_array_equal(wavelength, expected.wavelength_um)
-    # With both endpoint gravities included, the Euler and reciprocal-radius
-    # grids differ by up to 0.00201 ppm for this four-layer cloudy column.
+    # Allow for the different radius integration schemes.
     np.testing.assert_allclose(depth, expected.rprs2, rtol=0, atol=2.1e-9)

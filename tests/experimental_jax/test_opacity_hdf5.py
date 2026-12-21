@@ -8,11 +8,11 @@ import h5py
 import numpy as np
 import pytest
 
-pytest.importorskip("jax")
+jax = pytest.importorskip("jax")
 import jax.numpy as jnp
 
 from picaso.experimental_jax import Radtran
-from picaso.experimental_jax.opacity_kernels import accumulate_gas_tau, prepare_column_optics
+from picaso.experimental_jax.opacity_kernels import _bracket, accumulate_gas_tau, prepare_column_optics
 from picaso.opacity_hdf5 import convert_sqlite_to_hdf5
 
 
@@ -67,3 +67,40 @@ def test_hydrogen_continuum_in_cgs(tmp_path, storage):
     expected = np.array([1e-3 * (h2 / amagat)**2, 1e-26 * h2 * electron_pressure,
                          1e-39 * h * electrons, 1e-17 * h_minus])
     np.testing.assert_allclose(tau[0] / column.layer_dz[0], expected, rtol=5e-6)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_inverse_temperature_values_and_slopes(dtype):
+    grid = jnp.array([180., 275., 370.], dtype=dtype)
+    logs = jnp.array([-30., -27., -28.], dtype=dtype)
+
+    def interpolate(t):
+        left, right, w = _bracket(grid, t, inverse=True)
+        return logs[left] + w * (logs[right] - logs[left])
+
+    temperatures = np.array([150., 180., 235., 275., 300., 370., 400.])
+    actual, gradient = jax.jit(jax.vmap(jax.value_and_grad(interpolate)))(
+        jnp.asarray(temperatures, dtype=dtype))
+    # The slope changes sign at 275 K. Take the right-hand slope there
+    # and the interior slope at each endpoint.
+    cold, warm = np.diff(np.asarray(logs, float)) / np.diff(1. / np.asarray(grid, float))
+    expected = np.interp(1. / temperatures, 1. / np.asarray(grid, float)[::-1], np.asarray(logs)[::-1])
+    derivative = -np.array([0., cold, cold, warm, warm, warm, 0.]) / temperatures**2
+    rtol = 1e-6 if dtype == jnp.float32 else 1e-13
+    np.testing.assert_allclose(actual, expected, rtol=rtol)
+    np.testing.assert_allclose(gradient, derivative, rtol=rtol)
+
+
+def test_log_pressure_and_singleton_slopes():
+    def pressure_weight(log_p):
+        return _bracket(jnp.array([-3., -1., 0.]), log_p)[2]
+
+    log_p = jnp.array([-4., -3., -2., -1., 0., 1.])
+    weights, slopes = jax.vmap(jax.value_and_grad(pressure_weight))(log_p)
+    np.testing.assert_allclose(weights, [0., 0., 0.5, 0., 1., 1.])
+    np.testing.assert_allclose(slopes, [0., 0.5, 0.5, 1., 1., 0.])
+
+    def singleton_weight(t):
+        return _bracket(jnp.array([275.]), t, inverse=True)[2]
+
+    np.testing.assert_array_equal(jax.value_and_grad(singleton_weight)(jnp.array(275.)), [0., 0.])

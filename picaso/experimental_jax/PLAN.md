@@ -45,9 +45,10 @@ establishing the single-core baseline, using the same numerical kernels.
    density and binary coefficients (cm⁵) multiply two, including the
    electron density for `H-ff` and `H2-`.
 4. Interpolate log opacity in inverse temperature for both molecules
-   and continua, with log pressure for molecules. Test knots, boundaries,
-   and off-grid values and gradients. Compare spectra on matched grids,
-   accounting for the opposite spectral ordering in core PICASO.
+   and continua, with log pressure for molecules. Compare off-grid
+   spectra with core PICASO after reversing its spectral order. Use
+   shared temperature knots for Numba comparisons because that solver
+   interpolates in kelvin.
 5. Validate transmission, thermal emission, and reflected light with
    analytic cases and core PICASO before further performance tuning.
    Keep large opacity files and machine-specific benchmarks local.
@@ -153,8 +154,11 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
 - In streamed mode, keep HDF5 reads on the host. Use fixed-shape tile
   reads and reread tiles in reverse mode for transmission, thermal emission,
   and reflected light. Verify compilation reuse and bounded working memory.
-  Define the gradient contract at interpolation knots, clipping boundaries,
-  and correlated-k sorting ties as those paths land.
+- For opacity interpolation, use the right-hand derivative at interior
+  knots in increasing temperature or pressure, the interior derivative at
+  endpoints, and zero slope outside the table or on a singleton axis.
+  Define the gradient convention for correlated-k sorting ties when that
+  path lands.
 
 ### Opacity access, tiling, and precision
 
