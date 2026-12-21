@@ -47,6 +47,9 @@ def get_weights(molecule):
 
     weights = np.empty(len(molecule), dtype=np.float64)
     for i, species in enumerate(molecule):
+        if species == "e-":
+            weights[i] = 5.48579909e-4  # electron mass in atomic mass units
+            continue
         totmass = 0.0
         if separator in species:
             elements = [separate_molecule_name(j) for j in species.split(separator)]

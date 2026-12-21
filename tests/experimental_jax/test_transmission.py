@@ -80,10 +80,12 @@ def test_species_loops_match_full_grid_and_gradients(opacity_file, atmosphere):
     filename = opacity_file("log10_uint16")
     with h5py.File(filename, "r+") as file:
         file.copy("molecular/CO2", "molecular/N2")
+        del file["header/molecular_names"]
+        file["header/molecular_names"] = ["CO2", "N2"]
         nitrogen = file["molecular/N2"]
         nitrogen[:] = nitrogen[...][..., ::-1]
-        nitrogen.attrs["y_min"] -= 2.
-        nitrogen.attrs["y_max"] -= 2.
+        nitrogen.attrs["log10_min"] -= 2.
+        nitrogen.attrs["log10_max"] -= 2.
 
     pressure, temperature, mixing = atmosphere
 
@@ -154,6 +156,9 @@ def test_exclude_mol_matches_removing_opacity(opacity_file, atmosphere, mode, ki
     _, masked = model.transmission_spectrum(profile, planet, star=star, exclude_mol={"CO2": [kind]}, tile_size=3)
     with h5py.File(filename, "r+") as file:
         del file[dataset]
+        group = dataset.split("/")[0]
+        del file[f"header/{group}_names"]
+        file.create_dataset(f"header/{group}_names", data=list(file[group]), dtype=h5py.string_dtype())
     reference = Radtran(*args, **options)
     _, expected = reference.transmission_spectrum(profile, planet, star=star, tile_size=3)
     assert np.any(unmasked > masked)
@@ -378,6 +383,8 @@ def test_cpu_opacity_unroll(opacity_file, atmosphere, mode, options, expected, m
     filename = opacity_file()
     with h5py.File(filename, "r+") as file:
         file.copy("continuum/N2-xs", "continuum/N2-xs-second")
+        del file["header/continuum_names"]
+        file["header/continuum_names"] = list(file["continuum"])
     model = Radtran(filename, ["N2", "CO2"], opacity_mode=mode, **options)
     assert model._opacity_unroll == expected
     if mode == "resident":

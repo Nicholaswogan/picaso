@@ -18,7 +18,7 @@ def test_transit_matches_experimental(numba_reference, opacity_file, atmosphere,
     planet = numba_rt.Planet(1.1, 1.3)
     star = numba_rt.Star(0.95)
     interval = (0.75, 2.0)
-    expected_model = numba_reference(filename, wavelength_range=interval)
+    expected_model = numba_reference(opacity_file(storage, numba=True), wavelength_range=interval)
     try:
         expected = expected_model.spectrum(
             numba_rt.Atmosphere(species, pressure, temperature, mixing.copy(),
@@ -51,7 +51,7 @@ def test_cloudy_transit_matches_experimental(numba_reference, opacity_file, atmo
     opd = np.linspace(0.001, 0.05, layers.size * wave.size).reshape(layers.size, wave.size)
     w0, g0 = np.full_like(opd, 0.8), np.full_like(opd, 0.6)
     patch = {} if fraction is None else dict(do_holes=True, fhole=fraction, fthin_cld=scale)
-    legacy = numba_reference(filename)
+    legacy = numba_reference(opacity_file("log10_uint16", numba=True))
     try:
         expected = legacy.spectrum(
             numba_rt.Atmosphere(species, pressure, temperature, mixing.copy(), species_mu=weights),

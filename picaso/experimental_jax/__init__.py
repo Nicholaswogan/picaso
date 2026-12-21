@@ -227,10 +227,11 @@ class Radtran:
     Parameters
     ----------
     opacity_filename : str or path_like
-        Path to a resampled molecular and continuum opacity file.
+        Path to a PICASO v2 resampled HDF5 opacity file.
     species : iterable of str
         Nonempty collection of unique species names in the order of the
-        atmospheric mixing-ratio rows.
+        atmospheric mixing-ratio rows. Include "e-" for free electrons
+        and "H-" for the negative hydrogen ion when modeling their continua.
     molecular_weights : array_like of float or None, optional
         One finite, positive weight in atomic mass units per species, in
         the same order as `species`. The default is None, which looks up

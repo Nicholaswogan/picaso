@@ -6,7 +6,8 @@ from typing import NamedTuple
 import h5py
 import numpy as np
 
-_CIA_CONVERSION = 1.385277e-39
+from ..opacity_hdf5 import OpacityFile
+
 _OPACITY_TYPES = ("line", "continuum", "rayleigh")
 
 
@@ -63,51 +64,21 @@ def opacity_mask(species, exclude_mol):
                          for kind in _OPACITY_TYPES))
 
 
-def _axis(header, name, *, allow_empty=False):
-    values = np.asarray(header[name], dtype=np.float64)
-    if (values.ndim != 1 or (not values.size and not allow_empty)
-            or not np.all(np.isfinite(values)) or np.any(np.diff(values) <= 0)
-            or np.any(values <= 0)):
-        raise ValueError(f"header/{name} must be a finite, strictly increasing positive grid")
-    return values
+def _encoding(dataset):
+    """Map uint16 codes directly to natural log CGS coefficients."""
+    low, high = dataset.attrs["log10_min"], dataset.attrs["log10_max"]
+    return (high - low) / 65535.0, low
 
 
-def _text(value):
-    return value.decode() if isinstance(value, bytes) else value
-
-
-class _Table(NamedTuple):
-    name: str
-    scale: float
-    offset: float
-
-
-def _describe_table(dataset, shape, storage, offset=0.0):
-    if dataset.shape != shape:
-        raise ValueError(f"{dataset.name} has shape {dataset.shape}; expected {shape}")
-    if storage == "log10_uint16":
-        low, high = float(dataset.attrs["y_min"]), float(dataset.attrs["y_max"])
-        return _Table(dataset.name, (high - low) / np.iinfo(np.uint16).max, low + offset)
-    return _Table(dataset.name, 1.0, offset)
-
-
-def _finish_table_read(table, values, count):
-    if values.dtype == np.uint16:
-        values[..., count:] = 0
-    else:
-        decoded = values[..., :count]
-        if table.scale != 1.0:
-            decoded *= table.scale
-        if table.offset:
-            decoded += table.offset
-        values[..., count:] = -300.0
+def _pad_table(values, count):
+    values[..., count:] = 0 if values.dtype == np.uint16 else -300.0
 
 
 def _read_packed_tables(file, tables, out, rows, start, count):
     if not tables:
         return
 
-    first = file[tables[0].name]
+    first = file[tables[0]]
     source = first.id.get_space()
     indices = tuple(zip(*np.unravel_index(rows, first.shape[:-1])))
     destination = h5py.h5s.create_simple((out.shape[-1],))
@@ -116,11 +87,11 @@ def _read_packed_tables(file, tables, out, rows, start, count):
     # Read each contiguous wavelength interval directly into its packed row.
     # A union of disjoint rows can be much slower on chunked datasets.
     for table, values in zip(tables, out):
-        dataset = file[table.name]
+        dataset = file[table]
         for index, row in zip(indices, values):
             source.select_hyperslab((*index, start), block)
             dataset.id.read(destination, source, row)
-        _finish_table_read(table, values[:rows.size], count)
+        _pad_table(values[:rows.size], count)
 
 
 def _row_capacity(count, full_grid_size):
@@ -129,33 +100,34 @@ def _row_capacity(count, full_grid_size):
 
 
 class ResampledOpacitySource:
-    """Resolve the opacity datasets and read decoded wavelength intervals."""
+    """Read increasing-wavelength tiles, retaining uint16 codes until interpolation."""
 
     def __init__(self, filename, species, wavelength_range):
         self.filename = Path(filename).resolve()
-        with self.open() as file:
-            header = file["header"]
-            if header["opacity_type"].asstr()[()] != "molecular+continuum":
-                raise ValueError("JAX transit requires a resampled opacity file")
-            storage = header["storage_format"].asstr()[()]
-            if storage not in {"log10_uint16", "log10_float32"}:
-                raise ValueError(f"unsupported opacity storage format {storage!r}")
+        # Share schema validation and process metadata with core PICASO.
+        # Core exposes increasing wavenumber. JAX keeps the on-disk order.
+        with OpacityFile(self.filename) as opacity:
+            wavelength = opacity.wave[::-1]
+            pressure = opacity.pressure
+            temperature = opacity.temperature
+            continuum_temperature = opacity.continuum_temperatures
+            self._molecular = []
+            molecular_species = []
+            for i, name in enumerate(species):
+                if name in opacity.molecules:
+                    self._molecular.append(f"molecular/{name}")
+                    molecular_species.append(i)
 
-            for name, units in (
-                ("pressure_unit", {"bar", "bars"}),
-                ("temperature_unit", {"k", "kelvin", "kelvins"}),
-                ("wavelength_unit", {"micron", "microns", "um", "μm", "micrometer",
-                                     "micrometers", "micrometre", "micrometres"}),
-            ):
-                if name in header and header[name].asstr()[()].strip().casefold() not in units:
-                    raise ValueError(f"{filename}: incompatible header/{name}; expected one of {sorted(units)}")
-            if "molecular_unit" in header and header["molecular_unit"].asstr()[()] != "cm2/molecule":
-                raise ValueError(f"{filename}: molecular opacity must use cm2/molecule")
+            self._continuum = []
+            primary_species, secondary_species = [], []
+            species_index = {name: i for i, name in enumerate(species)}
+            for name, primary, secondary in opacity.continuum.values():
+                if primary not in species_index or (secondary is not None and secondary not in species_index):
+                    continue
+                self._continuum.append(f"continuum/{name}")
+                primary_species.append(species_index[primary])
+                secondary_species.append(species_index.get(secondary, -1))
 
-            wavelength = _axis(header, "wavelength")
-            pressure = _axis(header, "pressure")
-            temperature = _axis(header, "temperature")
-            continuum_temperature = _axis(header, "continuum_temperatures", allow_empty=True)
             if wavelength_range is None:
                 start, stop = 0, wavelength.size
             else:
@@ -167,62 +139,23 @@ class ResampledOpacitySource:
                 if start == stop:
                     raise ValueError("wavelength_range selects no wavelengths")
 
-            molecular_shape = (pressure.size, temperature.size, wavelength.size)
-            continuum_shape = (continuum_temperature.size, wavelength.size)
-            self._molecular = []
-            molecular_species = []
-            molecular_group = file["molecular"]
-            for i, name in enumerate(species):
-                if name in molecular_group:
-                    self._molecular.append(_describe_table(molecular_group[name], molecular_shape, storage))
-                    molecular_species.append(i)
-
-            self._continuum = []
-            primary_species, secondary_species = [], []
-            species_index = {name: i for i, name in enumerate(species)}
-            for dataset in file["continuum"].values():
-                attrs = dataset.attrs
-                primary = _text(attrs["primary_species"])
-                if primary not in species_index:
-                    continue
-                kind = _text(attrs["continuum_type"])
-                unit = _text(attrs["opacity_unit"])
-                if kind == "cia":
-                    secondary = _text(attrs["secondary_species"])
-                    if secondary not in species_index:
-                        continue
-                    expected_unit, offset = "cm-1 amagat-2", np.log10(_CIA_CONVERSION)
-                elif kind == "cross_section":
-                    secondary = None
-                    expected_unit, offset = "cm2/molecule", 0.0
-                else:
-                    raise ValueError(f"{dataset.name}: unsupported continuum type {kind!r}")
-                if unit != expected_unit or continuum_temperature.size == 0:
-                    raise ValueError(f"{dataset.name}: expected {expected_unit} and a continuum temperature grid")
-                self._continuum.append(_describe_table(dataset, continuum_shape, storage, offset))
-                primary_species.append(species_index[primary])
-                secondary_species.append(species_index.get(secondary, -1))
-
-            datasets = [file[table.name] for table in (*self._molecular, *self._continuum)]
-            read_encoded = storage == "log10_uint16" and all(
-                np.can_cast(dataset.dtype, np.uint16, casting="equiv") for dataset in datasets
-            )
-            chunks = {dataset.chunks[-1] if dataset.chunks is not None else None for dataset in datasets}
-            self.wavelength_chunk_size = chunks.pop() if len(chunks) == 1 else None
+        self.encoding = None
+        self._opacity_dtype = np.float64
+        with self.open() as file:
+            groups = (self._molecular, self._continuum)
+            chunks = {file[name].chunks for group in groups for name in group}
+            widths = {chunk[-1] if chunk else None for chunk in chunks}
+            self.wavelength_chunk_size = widths.pop() if len(widths) == 1 else None
+            if file["header/storage_format"].asstr()[()] == "log10_uint16":
+                self._opacity_dtype = np.uint16
+                self.encoding = tuple(
+                    np.log(10.0) * np.asarray([_encoding(file[name]) for name in group],
+                                              dtype=np.float64).reshape(-1, 2)
+                    for group in groups
+                )
 
         self._start = start
         self.wavelength = wavelength[start:stop].copy()
-        self.encoding = None
-        self._opacity_dtype = np.float64
-        if read_encoded:
-            self._opacity_dtype = np.uint16
-            # Store the affine transform to natural log for the final exp.
-            self.encoding = tuple(
-                np.log(10.0) * np.array(
-                    [(table.scale, table.offset) for table in tables], dtype=np.float64,
-                ).reshape(-1, 2)
-                for tables in (self._molecular, self._continuum)
-            )
         self.axes = OpacityAxes(
             np.log10(pressure), temperature, continuum_temperature,
             np.asarray(molecular_species, dtype=np.int32),
@@ -259,8 +192,8 @@ class ResampledOpacitySource:
         destination = np.s_[..., :count]
         for tables, arrays in ((self._molecular, out.molecular), (self._continuum, out.continuum)):
             for table, values in zip(tables, arrays):
-                file[table.name].read_direct(values, source_sel=source, dest_sel=destination)
-                _finish_table_read(table, values, count)
+                file[table].read_direct(values, source_sel=source, dest_sel=destination)
+                _pad_table(values, count)
         return count
 
     def read_packed(self, file, start, out, rows):

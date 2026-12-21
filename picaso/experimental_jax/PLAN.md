@@ -38,11 +38,12 @@ establishing the single-core baseline, using the same numerical kernels.
    Check the pure absorption solution and its temperature derivative,
    and compare both lower boundary conditions with core PICASO. The
    experimental Numba solver still reports the top layer midpoint.
-3. Adopt the resampled HDF5 schema in `picaso/opacity_hdf5.py`. Update the
-   fixtures and both resident and streamed reads together. Check version
-   2.0, use `log10_min` and `log10_max` for uint16 tables, and consume
-   binary coefficients directly in cm⁵. Check single-absorber cross
-   sections in cm² and the electron-dependent hydrogen processes.
+3. Use core `OpacityFile` for HDF5 v2 validation and process metadata.
+   Resident and streamed reads keep increasing wavelength order and
+   decode uint16 tables using `log10_min` and `log10_max`. Use CGS
+   coefficients directly. Cross sections (cm²) multiply one number
+   density and binary coefficients (cm⁵) multiply two, including the
+   electron density for `H-ff` and `H2-`.
 4. Interpolate log opacity in inverse temperature for both molecules
    and continua, with log pressure for molecules. Test knots, boundaries,
    and off-grid values and gradients. Compare spectra on matched grids,
@@ -228,8 +229,9 @@ Keep JAX tests under `tests/experimental_jax/`.
   Compare at matched optical inputs when testing a solver kernel, and record
   any grid, geometry, or output conventions needed to align the runs.
   Comparisons with `picaso.experimental` help validate the port using the
-  same opacity tables. Migrate those checks to core PICASO or analytic
-  fixtures before removing the experimental Numba implementation.
+  same synthetic opacities in each solver's own format. Migrate those
+  checks to core PICASO or analytic fixtures before removing the
+  experimental Numba implementation.
 - Solver tests cover analytic limits, finite-difference checks of gradients
   away from nonsmooth points, batch versus individual calls, resident versus
   streamed calls, and tiling. Keep tiny fixtures reproducible from a clean

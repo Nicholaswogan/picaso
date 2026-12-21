@@ -47,7 +47,7 @@ def test_float32_resident_spectrum_and_gradients(opacity_file, atmosphere):
 def test_float32_cia_combines_exponents_before_exp(opacity_file):
     filename = opacity_file()
     with h5py.File(filename, "r+") as file:
-        file["continuum/N2-N2"][:] = -11.0
+        file["continuum/N2-N2"][:] = -50.0
         file["continuum/N2-xs"][:] = -200.0
 
     pressure = np.geomspace(1e-3, 1e3, 30)
@@ -71,11 +71,10 @@ def test_float32_cia_combines_exponents_before_exp(opacity_file):
 def test_float32_cia_preserves_trace_species_contribution(opacity_file):
     filename = opacity_file()
     with h5py.File(filename, "r+") as file:
-        del file["molecular/CO2"]
-        del file["continuum/N2-xs"]
+        file["continuum/N2-xs"][:] = -200.0
         cia = file["continuum/N2-N2"]
         cia.attrs.update(primary_species="H2", secondary_species="O2")
-        cia[:] = 32.0
+        cia[:] = -7.0
 
     pressure = np.geomspace(0.9, 1.0, 6)
     mixing = np.broadcast_to(np.array([1., 1e-20, 1e-20])[:, None], (3, pressure.size))
@@ -221,7 +220,8 @@ def test_float32_partial_tile_gradients_match_float64(opacity_file, atmosphere, 
     filename = opacity_file("log10_uint16")
     with h5py.File(filename, "r+") as file:
         for name in ("molecular/CO2", "continuum/N2-N2", "continuum/N2-xs"):
-            file[name].attrs.update(y_min=-60.0, y_max=-58.0)
+            low = -99.0 if name == "continuum/N2-N2" else -60.0
+            file[name].attrs.update(log10_min=low, log10_max=low + 2.0)
     args = (filename, ["N2", "CO2"], [28.0, 44.0])
     profile, planet = Atmosphere(*atmosphere), Planet(1.2, 1.6)
 
