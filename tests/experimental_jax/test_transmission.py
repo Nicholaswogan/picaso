@@ -69,7 +69,22 @@ def test_tiles_batch_and_gradients_through_spectrum(opacity_file, atmosphere, st
     numerical = (objective(warmer, planet, star) - objective(cooler, planet, star)) / (2 * step)
     assert np.isfinite(profile_grad.temperatures).all() and abs(numerical) > 0
     np.testing.assert_allclose(profile_grad.temperatures @ direction, numerical, rtol=1e-7, atol=1e-13)
-    assert np.isfinite(planet_grad.mass) and planet_grad.radius > 0
+    # Perturb the CO2 abundance before the solver normalizes each level.
+    # This exercises both absorption and the composition-dependent scale height.
+    step = 1e-5
+
+    def abundance(scale):
+        profile = inputs._replace(mixing_ratios=mixing * np.array([[1.], [scale]]))
+        return objective(profile, planet, star)
+
+    numerical = (abundance(1 + step) - abundance(1 - step)) / (2 * step)
+    np.testing.assert_allclose(profile_grad.mixing_ratios[1] @ mixing[1], numerical, rtol=1e-6)
+    for field in ("radius", "mass"):
+        plus = planet._replace(**{field: getattr(planet, field) + step})
+        minus = planet._replace(**{field: getattr(planet, field) - step})
+        numerical = (objective(inputs, plus, star) - objective(inputs, minus, star)) / (2 * step)
+        np.testing.assert_allclose(getattr(planet_grad, field), numerical, rtol=1e-7)
+    assert planet_grad.radius > 0 and planet_grad.mass < 0
     np.testing.assert_allclose(star_grad.radius, -2 * objective(inputs, planet, star) / star.radius,
                                rtol=1e-13)
 
