@@ -22,35 +22,30 @@ integration with the main interface.
 
 | Target | First PR behavior | Success criterion |
 | --- | --- | --- |
-| CPU | Float64 by default, with optional float32. Stream resampled opacities from HDF5 or preload them into RAM. Single-core operation is the normal mode and benchmark baseline. | Warmed single-core performance is comparable to experimental Numba on matched cases. With streaming, peak memory and allocation churn are comparable to the Numba path, and working memory beyond inputs and the returned spectrum is bounded by tile size and HDF5 buffers on a normal laptop. |
+| CPU | Float64 by default, with optional float32. Stream resampled opacities from HDF5 or preload them into RAM. Single-core operation is the normal mode and benchmark baseline. | Warmed single-core throughput, peak streaming memory and allocation churn should be comparable to the recorded experimental Numba baseline on matched cases. Keep streaming working memory beyond inputs and the returned spectrum bounded by tile size and HDF5 buffers on a normal laptop. |
 | GPU | Resident opacities. Users can select float64 or float32. Parallel work spans wavelengths and batches of atmospheres or other model inputs. | Beat PLATON 7 on the same GPU in a matched transmission benchmark. Measure both single-spectrum latency and batched throughput, including the small batches a retrieval can request. |
 
 Wavelength parallelism on multiple CPU cores is desirable. Evaluate it after
 establishing the single-core baseline, using the same numerical kernels.
 
-## Integration on experimental_jax_v2
+## Integration with core PICASO
 
-1. Establish the CPU and GPU baseline with the existing JAX reader and
-   fixtures. Keep the standalone Numba package available for comparisons.
-   Core PICASO uses its own solver dispatch.
-2. Report JAX thermal emission at the top level, following PICASO #443.
+The standalone experimental Numba package has been retired. Core PICASO
+continues to use its production Numba kernels. JAX validation uses analytic
+solutions, independent numerical checks and core PICASO directly.
+
+1. Report JAX thermal emission at the top level, following PICASO #443.
    Check the pure absorption solution and its temperature derivative,
-   and compare both lower boundary conditions with core PICASO. The
-   experimental Numba solver still reports the top layer midpoint.
-3. Use core `OpacityFile` for HDF5 v2 validation and process metadata.
+   and compare both lower boundary conditions with core PICASO.
+2. Use core `OpacityFile` for HDF5 v2 validation and process metadata.
    Resident and streamed reads keep increasing wavelength order and
    decode uint16 tables using `log10_min` and `log10_max`. Use CGS
    coefficients directly. Multiply cross sections (cm²) by the absorber
    column. For binary coefficients (cm⁵), also include the pressure-averaged
    partner density for CIA or the layer electron density for `H-ff` and `H2-`.
-4. Interpolate log opacity in inverse temperature for both molecules
+3. Interpolate log opacity in inverse temperature for both molecules
    and continua, with log pressure for molecules. Compare off-grid
-   spectra with core PICASO after reversing its spectral order. Use
-   shared temperature knots for Numba comparisons because that solver
-   interpolates in kelvin.
-5. Validate transmission, thermal emission, and reflected light with
-   analytic cases and core PICASO before further performance tuning.
-   Keep large opacity files and machine-specific benchmarks local.
+   spectra with core PICASO after reversing its spectral order.
 
 ## Contribution boundaries
 
@@ -111,7 +106,7 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
 
 ### Spectrum interface
 
-- Follow the experimental Numba call style with
+- Use explicit solver methods such as
   `radtran.transmission_spectrum(atmosphere, planet, star=star)`. Return
   wavelengths and spectra on the selected RT grid. Batched spectra have
   leading batch axes and a final wavelength axis. A caller can define its
@@ -192,24 +187,15 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
 
 ## Remaining stages for the first PR
 
-1. **Scientific validation.** Check transmission chord density and vertical
-   convergence, thermal scattering and boundary conditions, and reflected
-   energy conservation and phase curves. Test gradients against independent
-   derivatives or finite differences. Quantify float32 errors against float64
-   in physical units. Investigate differences from core before changing physics.
-2. **Retire experimental Numba.** Inventory opacity management and conversion
-   utilities, decide what to preserve, and replace Numba-dependent tests.
-   After agreement on changes outside the JAX paths, remove the experimental
-   package and its tests. Verify JAX works independently.
-3. **Performance and memory.** Benchmark forward and differentiated spectra
+1. **Performance and memory.** Benchmark forward and differentiated spectra
    across CPU and GPU, single and batched, including CPU streaming. Measure
    compilation, warmed runtime and peak memory. Consider retaining HDF5
    dataset handles only if the benefit justifies the memory and complexity.
    Review portable defaults and tuning guidance.
-4. **Usability and documentation.** Review the public API, optional dependencies
+2. **Usability and documentation.** Review the public API, optional dependencies
    and installation. Provide spectrum and differentiable retrieval examples,
    explain scientific conventions and limitations, and prepare upstream CI.
-5. **PR preparation.** Reconcile HDF5 review changes and synchronize with
+3. **PR preparation.** Reconcile HDF5 review changes and synchronize with
    upstream dev. Review the complete diff, decide whether to curate submission
    history, and prepare a validation report and PR description.
 
@@ -227,10 +213,8 @@ Keep large data and machine-specific benchmarks local.
 - Use core PICASO as the primary reference for lasting solver parity tests.
   Compare at matched optical inputs when testing a solver kernel, and record
   any grid, geometry, or output conventions needed to align the runs.
-  Comparisons with `picaso.experimental` help validate the port using the
-  same synthetic opacities in each solver's own format. Migrate those
-  checks to core PICASO or analytic fixtures before removing the
-  experimental Numba implementation.
+  Check vertical convergence, thermal boundary conditions, reflected energy
+  and phase curves. Quantify float32 errors against float64 in physical units.
 - Solver tests cover analytic limits, finite-difference checks of gradients
   away from nonsmooth points, batch versus individual calls, resident versus
   streamed calls, and tiling. Keep tiny fixtures reproducible from a clean

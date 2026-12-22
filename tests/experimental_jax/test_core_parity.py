@@ -5,6 +5,7 @@ jax = pytest.importorskip("jax")
 
 from picaso import disco, fluxes
 from picaso.opacity_hdf5 import OpacityFile
+from picaso.rayleigh import Rayleigh
 from picaso.experimental_jax import Atmosphere, Clouds, Planet, Radtran, Star, Surface
 from picaso.experimental_jax.atmosphere import PreparedAtmosphere, prepare_atmosphere
 from picaso.experimental_jax.thermal import solve_thermal_tile
@@ -133,25 +134,26 @@ def test_thermal_mixed_scattering_uses_first_moment(opacity_file, atmosphere):
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
-def test_transit_matches_core_with_interpolated_opacities(opacity_file, atmosphere, storage, mode):
+@pytest.mark.parametrize("reference", [0.03, 1.0])
+def test_transit_matches_core_with_interpolated_opacities(opacity_file, atmosphere, storage, mode, reference):
     path = opacity_file(storage)
     pressure, temperature, mixing = atmosphere
     weights = np.array([28., 44.])
     model = Radtran(path, ["N2", "CO2"], weights, opacity_mode=mode)
     result = model.transmission_spectrum(
-        Atmosphere(*atmosphere), Planet(1., 1.), star=Star(1.), tile_size=3,
-        exclude_mol=dict.fromkeys(model.species, "rayleigh"),
+        Atmosphere(*atmosphere, reference_pressure=reference), Planet(1., 1.), star=Star(1.), tile_size=3,
     )
 
     # Hold the geometry fixed and independently interpolate and sum the
     # line, binary and single-absorber terms in core's wavenumber order.
-    column = prepare_atmosphere(pressure, temperature, mixing, weights, 6.3781e8, 5.972167867791379e27, 1.)
+    column = prepare_atmosphere(pressure, temperature, mixing, weights, 6.3781e8, 5.972167867791379e27, reference)
     t = np.asarray(column.layer_temperature)
     p = np.asarray(column.layer_pressure) * 1e-6
     with OpacityFile(path) as core:
         np.testing.assert_array_equal(result.wavelength, core.wave[::-1])
         lines = core.lookup("molecular", ["CO2"], t, p)
         continuum = core.lookup("continuum", ["N2N2", "N2-xs"], t)
+        rayleigh = Rayleigh(1e4 / core.wave)
     # Independently integrate P/(kT) with Simpson's rule, linear in 1/T.
     n = pressure * 1e6 / (1.380649e-16 * temperature)
     mid = (pressure[:-1] + pressure[1:]) * 1e6 * (1 / temperature[:-1] + 1 / temperature[1:]) / (4 * 1.380649e-16)
@@ -159,6 +161,8 @@ def test_transit_matches_core_with_interpolated_opacities(opacity_file, atmosphe
     n2 = (x * (n[:-1] + 4 * mid + n[1:]) / 6)[:, None]
     tau = lines["CO2"] * np.asarray(column.species_column[1])[:, None]
     tau += (continuum["N2-xs"] + n2 * continuum["N2N2"]) * np.asarray(column.species_column[0])[:, None]
+    for species, amount in zip(model.species, np.asarray(column.species_column)):
+        tau += amount[:, None] * (rayleigh.compute_sigma(species) / 6.02214086e23)
     # Both drivers use the outer level's P/T for the chord density.
     expected = fluxes.get_transit_1d(
         np.asarray(column.radius), _core_annulus_widths(column.radius), pressure.size, tau.shape[1],
