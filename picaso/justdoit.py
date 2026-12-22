@@ -146,6 +146,12 @@ def picaso(bundle,opacityclass, dimension = '1d',calculation='reflected',
     ------
     dictionary with albedos or fluxes or both (depending on what calculation type)
     """
+    # Optional connections can handle a spectrum without importing their backend here.
+    spectrum = getattr(opacityclass, '_picaso_spectrum', None)
+    if spectrum is not None:
+        return spectrum(bundle, dimension=dimension, calculation=calculation,
+                        full_output=full_output, plot_opacity=plot_opacity, as_dict=as_dict)
+
     inputs = bundle.inputs
 
     wno = opacityclass.wno
