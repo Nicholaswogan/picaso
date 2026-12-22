@@ -339,3 +339,24 @@ def test_lambert_phase_curve_and_derivative():
     # Allow for finite angular resolution near the limb and terminator.
     np.testing.assert_allclose(values, expected, rtol=5e-5)
     np.testing.assert_allclose(slopes, derivative, rtol=5e-5)
+
+
+def test_phase_integrated_energy_above_lambert_surface():
+    # In pure absorption the incident and emergent hemispheres each
+    # contribute one factor of 2 integral_0^1 mu exp(-tau/mu) dmu.
+    depth = jnp.array([[0., 0., 0.2, 1.]])
+    reflectance = jnp.array([1., 0.4, 0.7, 1.])
+    optics = reflected_optics(depth, jnp.zeros_like(depth), 0., 0., 0., False)
+
+    def albedo(angle):
+        geometry = reflected_geometry(Phase(angle, 16, 16), depth.dtype)
+        return solve_reflected_tile(*optics, reflectance, geometry, ReflectedSettings(), angle_group=16)
+
+    # Integrate over cos(phase) to recover the fraction of incident power reflected.
+    cos_phase, weights = np.polynomial.legendre.leggauss(24)
+    curve = jax.jit(jax.vmap(albedo))(jnp.arccos(cos_phase))
+    reflected = 2 * weights @ np.asarray(curve)
+    nodes, weights = np.polynomial.legendre.leggauss(96)
+    mu = (nodes[:, None] + 1) / 2
+    transmission = weights @ (mu * np.exp(-np.asarray(depth) / mu))
+    np.testing.assert_allclose(reflected, reflectance * transmission**2, rtol=1e-4)

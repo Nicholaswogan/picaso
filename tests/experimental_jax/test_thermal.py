@@ -51,6 +51,29 @@ def test_absorbing_layer_top_flux_and_temperature_gradient(precision):
     np.testing.assert_allclose(derivative, numerical, rtol=max(rtol, 1e-8))
 
 
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_thin_scattering_layer_converges_to_transparent_limit(precision):
+    # A finite temperature jump across a tenuous layer makes dB/dtau huge.
+    # It must not perturb the underlying flux or its optical depth derivative.
+    dtype = jnp.dtype(precision)
+    pressure = jnp.array([1e-6, 1e-4, 0.1, 1.], dtype)
+    temperature = jnp.array([210., 240., 270., 290.], dtype)
+    albedo = jnp.array([[0.9], [0.3], [0.6]], dtype)
+
+    def flux(scale, top):
+        depth = jnp.array([top, 0.1, 0.7], dtype)[:, None] * scale
+        return solve_thermal_tile(jnp.array([9.], dtype), pressure, temperature, depth,
+                                  albedo, 0.5 * albedo, jnp.array([0.1], dtype), True)[0]
+
+    evaluate = jax.jit(jax.value_and_grad(flux))
+    scale = jnp.array(1., dtype)
+    transparent = evaluate(scale, jnp.array(0., dtype))
+    assert transparent[0] > 0 and transparent[1] < 0
+    for depth in (1e-10, 1e-16):
+        thin = evaluate(scale, jnp.array(depth, dtype))
+        np.testing.assert_allclose(thin, transparent, rtol=1e-5 if precision == "float32" else 1e-9)
+
+
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_transparent_thermal_surface_and_stellar_ratio(opacity_file, atmosphere, mode, precision):
