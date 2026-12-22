@@ -94,7 +94,12 @@ def solve_thermal_tile(wavelength, pressure, temperature, tau, albedo, asymmetry
 
     # With mu1=1/2, divide the two streams by pi and the upward
     # angular source function by 2*pi. This keeps the solve dimensionless.
-    source_offset = slope / g_sum
+    # The usual particular solution B +/- slope/g_sum diverges for thin
+    # layers. Shift it by homogeneous modes with amplitudes (-em*A, A).
+    # Choosing A below cancels the offset for the incoming stream at each
+    # boundary. The outgoing offset then contains the small factor 1-em.
+    shift = (slope / g_sum) / (1.0 - gamma * em)
+    offset = shift * (-jnp.expm1(-growth)) * (1.0 + gamma)
     base = blackbody[:-1]
     lower_base = base + slope * tau
     top_tau = tau[0] * (pressure[0] / (pressure[1] - pressure[0]))
@@ -102,9 +107,12 @@ def solve_thermal_tile(wavelength, pressure, temperature, tau, albedo, asymmetry
     bottom = ((1.0 - reflectance) * blackbody[-1] if hard_surface
               else blackbody[-1] + 0.5 * slope[-1])
     positive, negative = _two_stream_coefficients(
-        gamma, ep, em, (base + source_offset, base - source_offset),
-        (lower_base + source_offset, lower_base - source_offset), top, bottom, reflectance,
+        gamma, ep, em, (base + offset, base),
+        (lower_base, lower_base - offset), top, bottom, reflectance,
     )
+    # Restore the original mode amplitudes for the angular source integral.
+    positive = positive - em * shift
+    negative = negative + shift
     positive = 0.5 * (2.0 - eigenvalue) * positive
     negative = 0.5 * gamma * (eigenvalue + 2.0) * negative
     source = base + slope * (albedo * asymmetry / g_sum)
