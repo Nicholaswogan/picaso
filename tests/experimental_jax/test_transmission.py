@@ -231,7 +231,30 @@ def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage, p
     np.testing.assert_allclose(actual, expected, rtol=rtol)
 
 
-@pytest.mark.parametrize("storage, dtype", [("log10_float32", np.float64), ("log10_uint16", np.uint16)])
+def test_streamed_buffers_use_fixed_row_bounds(opacity_file, atmosphere, monkeypatch):
+    # Three layers need at most twelve molecular rows on this 5 x 3 grid.
+    path = opacity_file()
+    with h5py.File(path, "r+") as file:
+        table = file["molecular/CO2"][:]
+        del file["header/pressure"], file["molecular/CO2"]
+        file["header/pressure"] = np.geomspace(0.001, 1.5, 5)
+        file["molecular/CO2"] = np.concatenate((table, table[:2]))
+    model = Radtran(path, ["N2", "CO2"], opacity_mode="streamed")
+    shapes = []
+    read = model._source.read_packed
+
+    def record(file, start, tables, rows):
+        shapes.append(tables.molecular.shape)
+        return read(file, start, tables, rows)
+
+    monkeypatch.setattr(model._source, "read_packed", record)
+    pressure, temperature, mixing = atmosphere
+    depth = _spectrum(model, pressure[:4], temperature[:4], mixing[:, :4], tile_size=4)
+    assert np.isfinite(depth).all()
+    assert shapes == [(1, 12, 4)] * 2
+
+
+@pytest.mark.parametrize("storage, dtype", [("log10_float32", np.float32), ("log10_uint16", np.uint16)])
 def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeypatch, storage, dtype):
     reads = []
     read = opacities._read_packed_tables

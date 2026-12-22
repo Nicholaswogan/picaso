@@ -7,6 +7,7 @@ from jax import lax
 import jax.numpy as jnp
 import numpy as np
 
+from .opacities import OpacityTables
 from .opacity_kernels import OpacityTile
 from .rayleigh import cross_sections
 
@@ -36,23 +37,17 @@ def stream_tiles(source, species, axes, wavelength, interpolation, tile_size, ev
             )
             selected.append(indices)
             packed.append((inverse.reshape(rows.shape), *weights))
-    dtype = np.dtype(wavelength.dtype)
-    layout = source.allocate_packed(tile_size, selected)
-    result_spec = jax.tree_util.tree_map(
-        lambda table: jax.ShapeDtypeStruct(table.shape, dtype if table.dtype.kind == "f" else table.dtype),
-        layout,
-    )
+    shapes = source.packed_shapes(tile_size, selected)
+    result_spec = OpacityTables(*(jax.ShapeDtypeStruct(shape, source.opacity_dtype) for shape in shapes))
 
     def read_tile(start, *rows):
         # Only integer offsets and row IDs cross the callback boundary.
+        tables = OpacityTables(*(np.zeros(shape, dtype=source.opacity_dtype) for shape in shapes))
         rows = tuple(np.asarray(row) for row in rows)
-        tables = source.allocate_packed(tile_size, rows)
         used = tuple(row[row >= 0] for row in rows)
         with source.open() as file:
             source.read_packed(file, int(start), tables, used)
-        return jax.tree_util.tree_map(
-            lambda table, spec: table.astype(spec.dtype, copy=False), tables, result_spec,
-        )
+        return tables
 
     @jax.checkpoint
     def compute(start):

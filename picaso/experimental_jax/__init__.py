@@ -327,7 +327,10 @@ class Radtran:
             tables = source.allocate(width)
             with source.open() as file:
                 source.read(file, 0, tables)
-            self._tables = OpacityTile(*self._put_inputs(tables), cross_sections(self.wavelength, self.species))
+            # Interpolation weights promote the selected entries to the solve precision.
+            self._tables = OpacityTile(
+                *jax.device_put(tables, self._device), cross_sections(self.wavelength, self.species),
+            )
 
     @staticmethod
     def _recommended_tile_size(source, opacity_mode, device):

@@ -95,13 +95,8 @@ def _read_packed_tables(file, tables, out, rows, start, count):
         _pad_table(values[:rows.size], count)
 
 
-def _row_capacity(count, full_grid_size):
-    # Bucket shapes to amortize JAX compilation across changing atmospheres.
-    return min(1 << (count - 1).bit_length(), full_grid_size) if count else 0
-
-
 class ResampledOpacitySource:
-    """Read increasing-wavelength tiles, retaining uint16 codes until interpolation."""
+    """Read increasing-wavelength tiles, retaining the storage dtype until interpolation."""
 
     def __init__(self, filename, species, wavelength_range):
         self.filename = Path(filename).resolve()
@@ -142,14 +137,14 @@ class ResampledOpacitySource:
                     raise ValueError("wavelength_range selects no wavelengths")
 
         self.encoding = None
-        self._opacity_dtype = np.float64
+        self.opacity_dtype = np.float32
         with self.open() as file:
             groups = (self._molecular, self._continuum)
             chunks = {file[name].chunks for group in groups for name in group}
             widths = {chunk[-1] if chunk else None for chunk in chunks}
             self.wavelength_chunk_size = widths.pop() if len(widths) == 1 else None
             if file["header/storage_format"].asstr()[()] == "log10_uint16":
-                self._opacity_dtype = np.uint16
+                self.opacity_dtype = np.uint16
                 self.encoding = tuple(
                     np.log(10.0) * np.asarray([_encoding(file[name]) for name in group],
                                               dtype=np.float64).reshape(-1, 2)
@@ -172,21 +167,16 @@ class ResampledOpacitySource:
     def allocate(self, width):
         return OpacityTables(
             np.empty((len(self._molecular), self.axes.pressure_log10.size,
-                      self.axes.temperature.size, width), dtype=self._opacity_dtype),
+                      self.axes.temperature.size, width), dtype=self.opacity_dtype),
             np.empty((len(self._continuum), self.axes.continuum_temperature.size, width),
-                     dtype=self._opacity_dtype),
+                     dtype=self.opacity_dtype),
         )
 
-    def allocate_packed(self, width, rows):
+    def packed_shapes(self, width, rows):
+        """The fixed-size row selections already bound the callback buffers."""
         molecular, continuum = rows
-        return OpacityTables(
-            np.zeros((len(self._molecular), _row_capacity(
-                molecular.size, self.axes.pressure_log10.size * self.axes.temperature.size,
-            ), width), dtype=self._opacity_dtype),
-            np.zeros((len(self._continuum), _row_capacity(
-                continuum.size, self.axes.continuum_temperature.size,
-            ), width), dtype=self._opacity_dtype),
-        )
+        return ((len(self._molecular), molecular.size, width),
+                (len(self._continuum), continuum.size, width))
 
     def read(self, file, start, out):
         """Fill one buffer and return its valid wavelength count."""
