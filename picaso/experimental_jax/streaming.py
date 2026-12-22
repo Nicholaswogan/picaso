@@ -45,7 +45,7 @@ def stream_tiles(source, species, axes, wavelength, interpolation, tile_size, ev
         tables = OpacityTables(*(np.zeros(shape, dtype=source.opacity_dtype) for shape in shapes))
         rows = tuple(np.asarray(row) for row in rows)
         used = tuple(row[row >= 0] for row in rows)
-        with source.open() as file:
+        with source.open_tile() as file:
             source.read_packed(file, int(start), tables, used)
         return tables
 

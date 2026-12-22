@@ -1,5 +1,6 @@
 """Host-side access to resampled HDF5 opacity tables."""
 
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import NamedTuple
 
@@ -100,6 +101,7 @@ class ResampledOpacitySource:
 
     def __init__(self, filename, species, wavelength_range):
         self.filename = Path(filename).resolve()
+        self._datasets = None
         # Share schema validation and process metadata with core PICASO.
         # Core exposes increasing wavenumber. JAX keeps the on-disk order.
         with OpacityFile(self.filename) as opacity:
@@ -163,6 +165,25 @@ class ResampledOpacitySource:
 
     def open(self):
         return h5py.File(self.filename, "r")
+
+    def open_tile(self):
+        datasets = self._datasets
+        return self.open() if datasets is None else nullcontext(datasets)
+
+    @contextmanager
+    def keep_open(self):
+        """Share HDF5's per-dataset chunk caches across tile reads."""
+        if self._datasets is not None:
+            yield
+            return
+        file = self.open()
+        self._datasets = {key: file[key] for key in self._molecular + self._continuum}
+        try:
+            yield
+        finally:
+            # Let h5py close the file when the last dataset is released.
+            # An in-flight callback may still hold its own reference.
+            self._datasets = None
 
     def allocate(self, width):
         return OpacityTables(

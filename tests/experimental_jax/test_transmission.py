@@ -231,6 +231,40 @@ def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage, p
     np.testing.assert_allclose(actual, expected, rtol=rtol)
 
 
+def test_streamed_dataset_reuse_is_scoped(opacity_file, atmosphere, monkeypatch):
+    path = opacity_file(wavelength_chunk=3)
+    model = Radtran(path, ["N2", "CO2"], opacity_mode="streamed")
+    pressure, temperature, mixing = atmosphere
+
+    def objective(t):
+        return _spectrum(model, pressure, t, mixing, tile_size=3).sum()
+
+    evaluate = jax.jit(jax.value_and_grad(objective))
+    expected = jax.block_until_ready(evaluate(temperature))
+    opens = 0
+    original = model._source.open
+
+    def record():
+        nonlocal opens
+        opens += 1
+        return original()
+
+    monkeypatch.setattr(model._source, "open", record)
+    with pytest.raises(RuntimeError, match="stop"):
+        with model.open_opacities():
+            for _ in range(2):
+                actual = jax.block_until_ready(evaluate(temperature))
+                for a, b in zip(actual, expected):
+                    np.testing.assert_array_equal(a, b)
+            assert opens == 1
+            raise RuntimeError("stop")
+    # A lingering read-only handle would prevent reopening for writing.
+    with h5py.File(path, "r+"):
+        pass
+    jax.block_until_ready(evaluate(temperature))
+    assert opens > 1
+
+
 def test_streamed_buffers_use_fixed_row_bounds(opacity_file, atmosphere, monkeypatch):
     # Three layers need at most twelve molecular rows on this 5 x 3 grid.
     path = opacity_file()

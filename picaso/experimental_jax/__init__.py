@@ -1,6 +1,7 @@
 """Standalone experimental JAX radiative transfer."""
 
 import operator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
@@ -352,6 +353,17 @@ class Radtran:
     def device(self):
         """JAX device that holds the opacity data and spectra."""
         return self._device
+
+    def open_opacities(self):
+        """Keep streamed HDF5 datasets open inside a ``with`` block.
+
+        Use ``with model.open_opacities():`` around repeated calls to reuse
+        HDF5's chunk caches at the cost of extra host memory per dataset.
+        Keep the file unchanged. Synchronize the last result before leaving
+        the block to finish pending reads. Resident models need no file
+        access, so this context has no effect on them.
+        """
+        return nullcontext() if self._source is None else self._source.keep_open()
 
     def _resolve_tile_size(self, tile_size):
         if isinstance(tile_size, str):
