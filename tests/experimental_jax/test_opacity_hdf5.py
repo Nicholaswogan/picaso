@@ -51,7 +51,7 @@ def test_hydrogen_continuum_in_cgs(tmp_path, storage, precision):
 
     path = tmp_path / "hydrogen.h5"
     convert_sqlite_to_hdf5(source, path, storage_format=storage, verbose=False)
-    model = Radtran(path, ["H2", "H", "e-", "H-"], precision=precision)
+    model = Radtran(path, ["H2", "H", "e-", "H-"], opacity_mode="resident", precision=precision)
     np.testing.assert_array_equal(model.wavelength, [1., 2., 4., 5.])
     assert float(model._species_mu[2]) == pytest.approx(5.4858e-4)
     dtype = model.wavelength.dtype

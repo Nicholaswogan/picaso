@@ -1,6 +1,6 @@
 """Host-side access to resampled HDF5 opacity tables."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
 from typing import NamedTuple
 
@@ -170,20 +170,15 @@ class ResampledOpacitySource:
         datasets = self._datasets
         return self.open() if datasets is None else nullcontext(datasets)
 
-    @contextmanager
-    def keep_open(self):
-        """Share HDF5's per-dataset chunk caches across tile reads."""
-        if self._datasets is not None:
-            yield
-            return
+    def cache_datasets(self):
+        """Keep HDF5's per-dataset chunk caches alive across tile reads."""
         file = self.open()
         self._datasets = {key: file[key] for key in self._molecular + self._continuum}
-        try:
-            yield
-        finally:
-            # Let h5py close the file when the last dataset is released.
-            # An in-flight callback may still hold its own reference.
-            self._datasets = None
+
+    def close(self):
+        # h5py closes the file when the last dataset is released. A callback
+        # already reading a tile can safely finish using its own reference.
+        self._datasets = None
 
     def allocate(self, width):
         return OpacityTables(

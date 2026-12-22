@@ -1,7 +1,7 @@
 """Standalone experimental JAX radiative transfer."""
 
 import operator
-from contextlib import nullcontext
+import weakref
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
@@ -241,10 +241,14 @@ class Radtran:
     wavelength_range : tuple of float or None, optional
         Inclusive lower and upper wavelength bounds in microns. The default
         is None, which selects the full wavelength grid.
-    opacity_mode : {"resident", "streamed"}, optional
-        "resident" loads the tables at setup. "streamed" reads one
-        wavelength tile at a time from disk and requires a CPU.
-        The default is "resident".
+    opacity_mode : {None, "resident", "streamed", "streamed_cached"}, optional
+        The default (None) selects "streamed" on CPU and "resident" on GPU.
+        "resident" loads the selected opacity tables at setup.
+        "streamed" opens the file for each wavelength tile on CPU.
+        "streamed_cached" also streams on CPU but keeps datasets open
+        across calls to reuse HDF5's chunk caches. This can use more RAM
+        per dataset. Use ``with Radtran(...) as model:`` or ``model.close()``
+        to release the caches promptly.
     precision : {"float64", "float32"}, optional
         Floating-point precision. The default is "float64", which requires
         enabling JAX 64-bit mode, for example with ``JAX_ENABLE_X64=1``.
@@ -274,17 +278,19 @@ class Radtran:
 
     def __init__(self, opacity_filename, species, molecular_weights=None, *,
                  wavelength_range=None,
-                 opacity_mode="resident", precision="float64", device="cpu", cpu_opacity_unroll=1):
+                 opacity_mode=None, precision="float64", device="cpu", cpu_opacity_unroll=1):
         if precision not in ("float32", "float64"):
             raise ValueError("precision must be 'float32' or 'float64'")
         if precision == "float64" and not jax.config.x64_enabled:
             raise ValueError("Radtran requires JAX float64. Set JAX_ENABLE_X64=1 before setup.")
         self._dtype = np.dtype(precision)
-        if opacity_mode not in ("resident", "streamed"):
-            raise ValueError("opacity_mode must be 'resident' or 'streamed'")
         if device not in ("cpu", "gpu"):
             raise ValueError("device must be 'cpu' or 'gpu'")
-        if device == "gpu" and opacity_mode == "streamed":
+        if opacity_mode is None:
+            opacity_mode = "resident" if device == "gpu" else "streamed"
+        if opacity_mode not in ("resident", "streamed", "streamed_cached"):
+            raise ValueError("opacity_mode must be None, 'resident', 'streamed' or 'streamed_cached'")
+        if device == "gpu" and opacity_mode != "resident":
             raise ValueError("GPU execution requires resident opacities")
         if isinstance(cpu_opacity_unroll, str):
             if cpu_opacity_unroll != "full":
@@ -322,7 +328,11 @@ class Radtran:
         self.wavelength, self._axes, self._species_mu, self._encoding = self._put_inputs(
             (source.wavelength, source.axes, weights, source.encoding),
         )
-        self._source = source if opacity_mode == "streamed" else None
+        self._source = source if opacity_mode != "resident" else None
+        if opacity_mode == "streamed_cached":
+            source.cache_datasets()
+            # Compiled callbacks can outlive the model and retain the source.
+            weakref.finalize(self, source.close)
         if self._source is None:
             width = self.wavelength.size
             tables = source.allocate(width)
@@ -335,7 +345,7 @@ class Radtran:
 
     @staticmethod
     def _recommended_tile_size(source, opacity_mode, device):
-        if opacity_mode == "streamed":
+        if opacity_mode != "resident":
             return source.wavelength_chunk_size or _DEFAULT_TILE_SIZE
         if device == "gpu":
             return _DEFAULT_GPU_TILE_SIZE
@@ -354,16 +364,19 @@ class Radtran:
         """JAX device that holds the opacity data and spectra."""
         return self._device
 
-    def open_opacities(self):
-        """Keep streamed HDF5 datasets open inside a ``with`` block.
+    def close(self):
+        """Release cached HDF5 datasets. Subsequent calls stream without caching.
 
-        Use ``with model.open_opacities():`` around repeated calls to reuse
-        HDF5's chunk caches at the cost of extra host memory per dataset.
-        Keep the file unchanged. Synchronize the last result before leaving
-        the block to finish pending reads. Resident models need no file
-        access, so this context has no effect on them.
+        Safe to call repeatedly. Resident models keep their device arrays.
         """
-        return nullcontext() if self._source is None else self._source.keep_open()
+        if self._source is not None:
+            self._source.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def _resolve_tile_size(self, tile_size):
         if isinstance(tile_size, str):
@@ -436,7 +449,7 @@ class Radtran:
 
         Notes
         -----
-        Both storage modes support JAX transformations, including
+        All opacity modes support JAX transformations, including
         ``jax.jit``, ``jax.vmap``, and forward- and reverse-mode autodiff.
         Streamed mode reads pressure and temperature bracket rows on the
         host from a fixed, read-only opacity file. Reverse mode rereads
@@ -513,7 +526,7 @@ class Radtran:
 
         Notes
         -----
-        Both storage modes support JIT compilation, batching, and autodiff.
+        All opacity modes support JIT compilation, batching, and autodiff.
         Streamed mode reads from a fixed, read-only opacity file and rereads
         tiles in reverse mode. Supply valid values when tracing, and capture
         species exclusions and surface boundary type outside differentiated
@@ -603,7 +616,7 @@ class Radtran:
         the normalized elastic albedo. The delta-Eddington correction uses
         the cloud share of scattering, so mixed cloud and Rayleigh optics can differ from
         core PICASO. Set `ReflectedSettings.raman` to "pollack" for the
-        wavelength-only correction. Both storage modes support JAX transforms
+        wavelength-only correction. All opacity modes support JAX transforms
         with fixed quadrature sizes and scattering choices. Streamed mode reads from
         a fixed, read-only opacity file and rereads tiles in reverse mode.
         """

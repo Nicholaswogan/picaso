@@ -5,6 +5,11 @@ atmospheres. Benchmark the solver, batch size, precision and gradient you
 will actually use. A setting that speeds up a single spectrum can slow
 down a batched likelihood or require more memory in reverse mode.
 
+When you omit `opacity_mode` or pass `None`, `Radtran` uses `"streamed"` on
+CPU and `"resident"` on GPU. Keep the opacity file available and unchanged
+for streamed calls. On CPU, choose `opacity_mode="resident"` to preload
+tables when you have enough RAM. GPU calculations require resident tables.
+
 ## Where memory goes
 
 **Resident tables** live on the selected device for the life of the model.
@@ -40,24 +45,29 @@ for interpolation are read. A reverse pass can reread them. HDF5 buffers,
 callback transfers, solver intermediates and the returned spectrum also
 consume memory. Keep the source file accessible throughout execution.
 
-For repeated streamed calculations, optionally keep the selected datasets
-open around the loop. This lets HDF5 reuse cached chunks across tiles and
-calls, especially when tiles cross chunk boundaries. It can increase host
-memory by up to the HDF5 raw chunk cache capacity **per dataset**, plus
-metadata. This capacity depends on the installed HDF5 library.
+Choose `opacity_mode="streamed"` to open the file for each tile and keep
+persistent memory low. For repeated CPU calculations, choose
+`opacity_mode="streamed_cached"` to keep the selected datasets open.
+This lets HDF5 reuse cached chunks across tiles and calls, especially
+when tiles cross chunk boundaries. Budget up to the HDF5 raw chunk cache
+capacity **per dataset**, plus metadata. This capacity depends on the
+installed HDF5 library.
 
 ```python
 import jax
+from picaso.experimental_jax import Radtran
 
-with model.open_opacities():
-    for params in proposals:
-        result = evaluate(params)
+with Radtran(opacity_file, species, opacity_mode="streamed_cached") as model:
+    for atmosphere in atmospheres:
+        result = model.transmission_spectrum(atmosphere, planet, star=star)
         jax.block_until_ready(result)
 ```
 
-Here `evaluate` uses the same model on every call. Outside the block,
-streamed calls open and close the file for each tile. The context has no
-effect on a resident model.
+You can also construct the model without a `with` block and call
+`model.close()` to release the caches. After closing, the model continues
+to work in ordinary streamed mode. An in-flight read can finish before
+its file handle is released. Closing a resident model leaves its arrays
+on the device.
 
 ## What to tune
 

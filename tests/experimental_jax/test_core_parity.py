@@ -113,7 +113,7 @@ def test_cloud_thermal_spectrum_matches_core(opacity_file, atmosphere, patchy):
 
 
 def test_thermal_mixed_scattering_uses_first_moment(opacity_file, atmosphere):
-    model = Radtran(opacity_file(empty=True), ["N2", "CO2"], [28., 44.])
+    model = Radtran(opacity_file(empty=True), ["N2", "CO2"], [28., 44.], opacity_mode="resident")
     pressure, temperature, mixing = atmosphere
     wave = np.asarray(model.wavelength)
     column = prepare_atmosphere(pressure, temperature, mixing, np.array([28., 44.]),

@@ -115,9 +115,10 @@ def test_recommended_gpu_tile_caps_the_width_on_a_large_grid(gpu, opacity_file, 
     np.testing.assert_allclose(default, full, rtol=5e-6)
 
 
-def test_gpu_requires_resident_opacities(opacity_file):
+@pytest.mark.parametrize("mode", ["streamed", "streamed_cached"])
+def test_gpu_requires_resident_opacities(opacity_file, mode):
     with pytest.raises(ValueError, match="GPU execution requires resident opacities"):
-        Radtran(opacity_file(), ["N2", "CO2"], [28., 44.], device="gpu", opacity_mode="streamed")
+        Radtran(opacity_file(), ["N2", "CO2"], [28., 44.], device="gpu", opacity_mode=mode)
 
 
 def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu):
