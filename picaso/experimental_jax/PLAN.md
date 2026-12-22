@@ -2,28 +2,21 @@
 
 ## Goal and scope
 
-Build a standalone, differentiable 1D radiative-transfer solver in
-`picaso/experimental_jax/`. Start with transmission and use it to settle the
-API, opacity access, batching, differentiation, and memory design before
-porting thermal emission and reflected light.
+The first PR delivers standalone, differentiable 1D transmission, thermal
+emission and reflected light using resampled PICASO HDF5 v2 opacities.
+Include clouds and patchy clouds, the Pollack Raman approximation, batching,
+automatic differentiation, CPU resident and streamed execution, and GPU
+resident execution. Keep JAX optional and standalone spectra independent
+of the main PICASO reference-data directory.
 
-Use the experimental Numba solver as a reference for atmosphere preparation,
-numerical solvers, and memory behavior. The JAX implementation is intended
-to replace that experimental path once it reaches parity and meets the
-performance goals.
-The long-term plan is to remove `picaso/experimental/` after the transition.
-During development both implementations can be run side by side.
-The first phase covers 1D spectra, including reflected light, Raman scattering,
-and correlated-k. Longer term, extend the same numerical kernels to
-three-dimensional atmospheres and to a batchable JAX rewrite of PICASO's
-climate models. Integration with the main PICASO interface is outside the
-first phase. Core PICASO is the long-term numerical reference. Keep JAX
-an optional dependency for existing PICASO users and keep standalone
-spectra independent of the main PICASO reference-data directory.
+Defer correlated-k, full Raman redistribution and a custom bounded streaming
+cache. Evaluate simple reuse of HDF5's built-in chunk cache during performance
+testing. Longer-term goals include 3D atmospheres, climate calculations and
+integration with the main interface.
 
-| Target | First-phase behavior | Success criterion |
+| Target | First PR behavior | Success criterion |
 | --- | --- | --- |
-| CPU | Float64 by default, with optional float32. Resampled opacities can be streamed from HDF5 with an optional bounded cache or preloaded into RAM. Correlated-k opacities are resident. Single-core operation is the normal mode and benchmark baseline. | Warmed single-core performance is comparable to experimental Numba on matched cases. With streaming, peak memory and allocation churn are comparable to the Numba path, and working memory beyond inputs and the returned spectrum is bounded by tile size and cache budget on a normal laptop. |
+| CPU | Float64 by default, with optional float32. Stream resampled opacities from HDF5 or preload them into RAM. Single-core operation is the normal mode and benchmark baseline. | Warmed single-core performance is comparable to experimental Numba on matched cases. With streaming, peak memory and allocation churn are comparable to the Numba path, and working memory beyond inputs and the returned spectrum is bounded by tile size and HDF5 buffers on a normal laptop. |
 | GPU | Resident opacities. Users can select float64 or float32. Parallel work spans wavelengths and batches of atmospheres or other model inputs. | Beat PLATON 7 on the same GPU in a matched transmission benchmark. Measure both single-spectrum latency and batched throughput, including the small batches a retrieval can request. |
 
 Wavelength parallelism on multiple CPU cores is desirable. Evaluate it after
@@ -173,7 +166,7 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
   by tile size and batch size, even when the full table is resident.
 - Upload resident GPU opacities during setup. Compare keeping encoded integer
   tables resident and decoding the tile on device with storing decoded
-  float32 or float64 values. Keep the host cache optional and size it by bytes.
+  float32 or float64 values. Account for HDF5 buffers in host memory estimates.
   Measure live intermediates and allocation churn separately from device
   allocator reservations, and profile gradients as well as forward passes.
 - Batch model inputs independently of wavelength tiling. Start with a small
@@ -191,43 +184,39 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
   contributions, such as transmission through a very opaque layer, can round
   to zero.
 
-## Implementation sequence
+## Remaining stages for the first PR
 
-1. **CPU resident resampled transmission.** Implement the minimal API, load a
-   small real or generated opacity table, and compute float64 transit depths
-   with the tile kernel. Check agreement with experimental Numba and core
-   PICASO, add an analytic case, and differentiate a scalar objective through
-   the public spectrum call. Measure warmed single-core time and peak memory.
-2. **Prove the streaming boundary.** Add a minimal CPU HDF5 tile loop that
-   reuses the kernel. Match resident results across several tiles, including a
-   partial last tile. Measure memory as the wavelength grid grows at fixed
-   tile size. For uncached reads, determine the required interpolation rows
-   once per atmosphere and read only those rows per tile.
-3. **Object API for clear-sky transit.** Add `Atmosphere`, `Planet`, and
-   `Star`. Verify that the object-based call gives matching spectra in
-   resident and streamed modes and preserves resident gradients and batching.
-4. **GPU resident transmission.** When GPU hardware is available, run the
-   same kernels on CUDA. Batch atmospheres, check float32 scaling and gradients
-   against float64, and measure throughput over batch and wavelength tile sizes.
-   Compare quantized and decoded residency, and run the matched PLATON 7 comparison.
-5. **Complete the CPU modes.** Add the optional bounded streaming cache and
-   verify the streamed differentiation design. Add resident correlated-k
-   interpolation, gas mixing, and quadrature, and verify that mode on both
-   CPU and GPU. Measure single-core performance on resampled and correlated-k
-   cases. Evaluate optional CPU wavelength parallelism once those baselines
-   are stable.
-6. **Add cloudy transit and port thermal emission and reflected light.**
-   Add the remaining input objects and properties as each solver needs them.
-   Reuse the API and tile design. Cover the existing 1D boundary conditions,
-   scattering, cloud handling, and geometry in parity tests. Establish
-   solver-specific precision and gradient tolerances before considering the
-   1D rewrite complete.
-7. **Add Raman scattering to reflected light.** Verify redistribution across
-   wavelength tiles against PICASO and measure the cost on matched spectra.
+1. **Scientific validation.** Check transmission chord density and vertical
+   convergence, thermal scattering and boundary conditions, and reflected
+   energy conservation and phase curves. Test gradients against independent
+   derivatives or finite differences. Quantify float32 errors against float64
+   in physical units. Investigate differences from core before changing physics.
+2. **Retire experimental Numba.** Inventory opacity management and conversion
+   utilities, decide what to preserve, and replace Numba-dependent tests.
+   After agreement on changes outside the JAX paths, remove the experimental
+   package and its tests. Verify JAX works independently.
+3. **Performance and memory.** Benchmark forward and differentiated spectra
+   across CPU and GPU, single and batched, including CPU streaming. Measure
+   compilation, warmed runtime and peak memory. Consider retaining HDF5
+   dataset handles only if the benefit justifies the memory and complexity.
+   Review portable defaults and tuning guidance.
+4. **Usability and documentation.** Review the public API, optional dependencies
+   and installation. Provide spectrum and differentiable retrieval examples,
+   explain scientific conventions and limitations, and prepare upstream CI.
+5. **PR preparation.** Reconcile HDF5 review changes and synchronize with
+   upstream dev. Review the complete diff, decide whether to curate submission
+   history, and prepare a validation report and PR description.
 
 ## Tests and benchmarks
 
-Keep JAX tests under `tests/experimental_jax/`.
+Keep standard JAX tests under `tests/experimental_jax/`. They run without
+external opacity files using analytic cases and small generated fixtures.
+Run the CPU suite in GitHub Actions and GPU checks on demand.
+
+Develop extended validation locally with a user-supplied HDF5 file. Record
+required species, wavelength and pressure-temperature coverage for each case.
+Discuss inclusion with upstream before adding these checks to the repository.
+Keep large data and machine-specific benchmarks local.
 
 - Use core PICASO as the primary reference for lasting solver parity tests.
   Compare at matched optical inputs when testing a solver kernel, and record
@@ -240,9 +229,7 @@ Keep JAX tests under `tests/experimental_jax/`.
   away from nonsmooth points, batch versus individual calls, resident versus
   streamed calls, and tiling. Keep tiny fixtures reproducible from a clean
   checkout.
-- Start with local tests. Add a small Linux CPU GitHub Actions job for this
-  directory with the first working transit implementation. Start GPU checks on
-  demand on real hardware. Verify device placement, both precisions, batching,
+- Verify GPU device placement, both precisions, batching,
   and a gradient through a device-resident scalar likelihood. Keep throughput
   and memory benchmarks separate from pass/fail CI.
 - For CPU comparisons, match the spectral and vertical grids, gases, opacity
