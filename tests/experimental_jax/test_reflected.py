@@ -10,7 +10,7 @@ import jax.numpy as jnp
 from picaso import disco, fluxes
 from picaso.experimental_jax import Atmosphere, Clouds, Phase, Planet, Radtran, ReflectedSettings, Surface
 from picaso.experimental_jax.geometry import ReflectedGeometry, reflected_geometry
-from picaso.experimental_jax.reflected import _Optics, _diffuse_phase, reflected_optics, solve_reflected_tile
+from picaso.experimental_jax.reflected import _diffuse_phase, reflected_optics, solve_reflected_tile
 
 
 @pytest.fixture(scope="module")
@@ -39,12 +39,6 @@ def _jax_albedo(gas, rayleigh, opd, w0, g0, reflectance, phase, settings):
     return solve_reflected_tile(*optics, reflectance, reflected_geometry(phase, gas.dtype), settings)
 
 
-@jax.jit
-def _jax_albedo_at_matched_optics(original, diffuse, fcloud, fray, reflectance, phase, settings):
-    geometry = reflected_geometry(phase, original.dtau.dtype)
-    return solve_reflected_tile(original, diffuse, fcloud, fray, reflectance, geometry, settings)
-
-
 @pytest.mark.parametrize("toon", ["quadrature", "eddington"])
 @pytest.mark.parametrize("single", ["cahoy", "OTHG", "TTHG", "TTHG_ray"])
 @pytest.mark.parametrize("multi", ["N=2", "N=1"])
@@ -62,12 +56,13 @@ def test_reflected_toon_option_matrix_matches_core(optical_inputs, toon, single,
     def cumulative(depth):
         return np.pad(np.cumsum(depth, axis=0), ((1, 0), (0, 0)))
 
-    f = g0**2 if correction else np.zeros_like(g0)
+    # Supply core Toon with Eq. 12 optics, computed independently of reflected_optics.
+    g_mix = fcloud * g0
+    f = g_mix**2 if correction else np.zeros_like(g0)
     corrected_depth = dtau * (1.0 - w0 * f)
     corrected_w0 = w0 * (1.0 - f) / (1.0 - w0 * f)
-    corrected_g = (g0 - f) / (1.0 - f)
-    original = _Optics(dtau, cumulative(dtau), w0, g0)
-    diffuse = _Optics(corrected_depth, cumulative(corrected_depth), corrected_w0, corrected_g)
+    # Core multiplies the supplied asymmetry by fcloud in the diffuse terms.
+    corrected_g = (g_mix - f) / (1.0 - f) / fcloud
     settings = ReflectedSettings(single, multi, toon, correction)
     gauss, gweight, cheby, tweight = disco.get_angles_3d(3, 2)
     for angle in (0.0, 0.85):
@@ -82,9 +77,23 @@ def test_reflected_toon_option_matrix_matches_core(optical_inputs, toon, single,
             toon_coefficients=["quadrature", "eddington"].index(toon),
         )
         expected = disco.compress_disco(nwave, cos_phase, flux, gweight, tweight, np.ones(nwave))
-        actual = _jax_albedo_at_matched_optics(original, diffuse, fcloud, fray, reflectance,
-                                               Phase(angle, 3, 2), settings)
+        actual = _jax_albedo(*optical_inputs, reflectance, Phase(angle, 3, 2), settings)
         np.testing.assert_allclose(actual, expected, rtol=2e-10, atol=2e-14)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_delta_eddington_uses_mixture_asymmetry(dtype):
+    # Clouds supply 1/4 of scattering. With g_cloud = 0.8, Eq. 12 removes
+    # 4% of total scattering and leaves a diffuse first moment of 1/6.
+    gas = jnp.array([[0.5]], dtype=dtype)
+    original, diffuse, fraction, _ = reflected_optics(
+        gas, 0.375, 0.25, 0.5, 0.8, True, raman_factor=1.0,
+    )
+    rtol = 1e-6 if dtype == jnp.float32 else 1e-14
+    np.testing.assert_allclose(original.asymmetry, 0.8, rtol=rtol)
+    np.testing.assert_allclose(diffuse.dtau, 1.125 - 0.04 * 0.5, rtol=rtol)
+    np.testing.assert_allclose(diffuse.albedo, 0.48 / 1.105, rtol=rtol)
+    np.testing.assert_allclose(fraction * diffuse.asymmetry, 1 / 6, rtol=rtol)
 
 
 def test_reflected_diffuse_correction_preserves_thin_cloud_limit(optical_inputs):
@@ -277,7 +286,7 @@ def test_pollack_optics_matches_core_lookup(optical_inputs):
     original, diffuse, cloud_fraction, _ = reflected_optics(gas, rayleigh, cloud, w0, asymmetry, True, factor)
     depth = gas + rayleigh + cloud
     albedo = (expected * rayleigh + cloud * w0) / depth
-    correction = cloud_fraction * asymmetry**2
+    correction = (cloud_fraction * asymmetry)**2
     np.testing.assert_allclose(original.dtau, depth, rtol=1e-14)
     np.testing.assert_allclose(original.albedo, albedo, rtol=1e-14)
     np.testing.assert_allclose(diffuse.dtau, depth * (1 - albedo * correction), rtol=1e-14)

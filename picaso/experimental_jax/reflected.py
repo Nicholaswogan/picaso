@@ -37,8 +37,8 @@ class ReflectedSettings:
         Two-stream coefficient scheme. The default is "quadrature".
     delta_eddington : bool, optional
         Apply the forward-peak correction to the diffuse calculation.
-        The correction weights the cloud forward peak by its share of
-        scattering. The default is True.
+        The forward fraction is the square of the scattering-weighted
+        asymmetry of the cloud and Rayleigh mixture. The default is True.
     frac_a, frac_b, frac_c : float, optional
         Forward-lobe fraction is `frac_a + frac_b * g_back ** frac_c`.
         Defaults are 1, -1, and 2. A negative back-lobe asymmetry requires
@@ -118,12 +118,12 @@ def reflected_optics(gas, rayleigh, cloud_depth, cloud_albedo, asymmetry, delta_
     albedo = jnp.minimum(layer_ratio(raman_factor * rayleigh + cloud_scattering, dtau), ceiling)
     original = _Optics(dtau, _cumulative(dtau), albedo, g)
     if delta_eddington:
-        # The forward peak belongs to cloud scattering. Keep Rayleigh in
-        # the diffuse field even when a thin cloud has a strongly forward lobe.
-        cloud_forward = g**2
-        forward = cloud_fraction * cloud_forward
+        # Batalha et al. (2019), Eq. 12. Rayleigh has zero first moment.
+        g_mix = cloud_fraction * g
+        forward = g_mix**2
         scatter_scale = 1.0 - forward
-        g_diffuse = (g - cloud_forward) / jnp.where(scatter_scale > 0.0, scatter_scale, 1.0)
+        # The diffuse solver multiplies by cloud_fraction, giving g_mix / (1 + g_mix).
+        g_diffuse = layer_ratio(g, 1.0 + g_mix)
         scale = 1.0 - albedo * forward
         dtau_diffuse = dtau * scale
         diffuse = _Optics(dtau_diffuse, _cumulative(dtau_diffuse),
