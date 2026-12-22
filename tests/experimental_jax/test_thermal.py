@@ -135,3 +135,24 @@ def test_patchy_thermal_batches_and_differentiates(opacity_file, atmosphere, the
     ) / (2.0 * step)
     assert np.isfinite(grad_t).all() and np.isfinite(grad_s)
     np.testing.assert_allclose(grad_t @ direction + grad_s, numerical, rtol=1e-6)
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_isothermal_absorption_preserves_blackbody_flux(precision):
+    # With a black lower boundary at the same temperature, emission exactly
+    # replaces absorbed radiation at every wavelength, even for thick layers.
+    wave = jnp.array([3., 8., 20.], dtype=precision)
+    pressure = jnp.array([0.001, 0.1, 0.3, 1.], dtype=precision)
+    depth = jnp.array([[0., 0.3, 50.], [1e-6, 2., 3.], [0.01, 1., 0.]], dtype=precision)
+    zeros = jnp.zeros_like(depth)
+
+    def flux(scale):
+        return solve_thermal_tile(wave, pressure, jnp.full_like(pressure, 700.), depth * scale,
+                                  zeros, zeros, zeros[0], hard_surface=True)
+
+    scale = jnp.asarray(1., dtype=precision)
+    actual, derivative = jax.jvp(flux, (scale,), (scale,))
+    expected = np.pi * _planck(np.asarray(wave, float), 700.)
+    tolerance = 1e-5 if precision == "float32" else 2e-13
+    np.testing.assert_allclose(actual, expected, rtol=tolerance)
+    np.testing.assert_allclose(derivative / expected, 0., atol=tolerance)

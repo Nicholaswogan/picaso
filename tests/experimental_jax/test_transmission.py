@@ -407,3 +407,23 @@ def test_cpu_opacity_unroll(opacity_file, atmosphere, mode, options, expected, m
 def test_cpu_opacity_unroll_requires_positive_integer_or_full(opacity_file, unroll, error):
     with pytest.raises(error):
         Radtran(opacity_file(), ["N2", "CO2"], cpu_opacity_unroll=unroll)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_opaque_shells_block_their_projected_disks(dtype):
+    from picaso.experimental_jax.transmission import prepare_atmosphere, prepare_geometry, solve_tile
+
+    # Use an uneven grid so copying a neighboring shell's width is detectable.
+    pressure = np.array([0.001, 0.01, 0.011, 1.])
+    star, radius, mass, mu, temperature = 6.957e10, 6.3781e8, 5.972167867791379e27, 28., 300.
+    coefficient = 1.380649e-16 * temperature / (6.67430e-8 * mass * mu * 1.66053906660e-24)
+    radii = 1 / (1 / radius + coefficient * np.log(pressure / pressure[-1]))
+    # Each wavelength has one opaque shell, except the last which is clear.
+    tau = 1e6 * jnp.eye(3, 4, dtype=dtype)
+    for anchor in (0, 1, -1):
+        inputs = (pressure, np.full(4, temperature), np.ones((1, 4)), [mu],
+                  radii[anchor], mass, pressure[anchor])
+        column = prepare_atmosphere(*(jnp.asarray(x, dtype=dtype) for x in inputs))
+        geometry = prepare_geometry(column, jnp.asarray(star, dtype=dtype))
+        depth = solve_tile(tau, geometry)
+        np.testing.assert_allclose(depth, (radii / star)**2, rtol=1e-6 if dtype == jnp.float32 else 2e-14)

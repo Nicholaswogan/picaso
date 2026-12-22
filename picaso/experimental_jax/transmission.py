@@ -26,9 +26,9 @@ def prepare_geometry(atmosphere, star_radius):
     # Mask before sqrt so the derivative never evaluates a tangent or invalid chord.
     reaches = index[None, :] <= index[:, None]
     crosses = index[None, :] < index[:, None]
+    thickness = atmosphere.layer_dz / radius_unit
     if scaled:
         # Sum thicknesses to each tangent and rationalize the difference of roots.
-        thickness = atmosphere.layer_dz / radius_unit
         radial_difference = jnp.cumsum(jnp.where(reaches, thickness, 0.0)[:, ::-1], axis=1)[:, ::-1]
         inner_difference = jnp.pad(radial_difference[:, 1:], ((0, 0), (0, 1)))
         outer_length = jnp.sqrt(jnp.where(reaches, radial_difference * (outer + tangent), 1.0))
@@ -40,7 +40,9 @@ def prepare_geometry(atmosphere, star_radius):
         inner_length = jnp.sqrt(jnp.where(crosses, (inner - tangent) * (inner + tangent), 1.0))
         chord = jnp.where(reaches, outer_length - jnp.where(crosses, inner_length, 0.0), 0.0)
     scale = (2.0 * _AMU * radius_unit) * atmosphere.layer_mubar * atmosphere.chord_density / atmosphere.column_mass
-    annuli = 2.0 * z[1:] * (atmosphere.level_dz[1:] / radius_unit) / star_radius**2
+    # Each tangent samples the annulus between its level and the one above.
+    # Factor the difference of squares to retain sub-ULP thicknesses in float32.
+    annuli = (z[:-1] + z[1:]) * thickness / star_radius**2
     return chord * scale, annuli, (z[-1] / star_radius)**2
 
 

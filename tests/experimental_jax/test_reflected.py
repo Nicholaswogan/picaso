@@ -318,3 +318,24 @@ def test_pollack_reflected_spectrum_tiles_batch_and_differentiate(opacity_file, 
     expected_grad = jax.grad(lambda scale: reference(scale).sum())(0.2)
     assert np.isfinite(grad) and abs(expected_grad) > 0
     np.testing.assert_allclose(grad, expected_grad, rtol=2e-11)
+
+
+def test_lambert_phase_curve_and_derivative():
+    # The disk integral of a transparent atmosphere over a unit Lambert
+    # surface has a closed form at every phase, independent of quadrature.
+    zeros = jnp.zeros((1, 1))
+    optics = reflected_optics(zeros, zeros, zeros, zeros, zeros, False)
+
+    def albedo(angle):
+        geometry = reflected_geometry(Phase(angle, 24, 24), zeros.dtype)
+        return solve_reflected_tile(*optics, jnp.ones(1), geometry, ReflectedSettings(), angle_group=24)[0]
+
+    angles = np.array([0.4, np.pi / 2, 2.6, 2 * np.pi - 0.4])
+    values, slopes = jax.jit(jax.vmap(jax.value_and_grad(albedo)))(jnp.asarray(angles))
+    alpha = np.minimum(angles, 2 * np.pi - angles)
+    factor = 2 / (3 * np.pi)
+    expected = factor * (np.sin(alpha) + (np.pi - alpha) * np.cos(alpha))
+    derivative = -factor * (np.pi - alpha) * np.sin(angles)
+    # Allow for finite angular resolution near the limb and terminator.
+    np.testing.assert_allclose(values, expected, rtol=5e-5)
+    np.testing.assert_allclose(slopes, derivative, rtol=5e-5)

@@ -11,9 +11,14 @@ from picaso.experimental_jax.thermal import solve_thermal_tile
 from picaso.experimental_jax.transmission import prepare_geometry, solve_tile
 
 
+def _core_annulus_widths(radius):
+    # Core weights each tangent by 2*r*dz. Match the exact annulus areas.
+    r = np.asarray(radius)
+    return np.r_[0., -np.diff(r**2) / (2 * r[1:])]
+
+
 def test_transit_kernel_matches_core_at_matched_geometry_and_opacity():
     z = np.array([9., 8.8, 8.5, 8.2]) * 1e8
-    dz = np.array([2., 2., 3., 3.]) * 1e7
     pressure = np.array([1e3, 1e4, 1e5])
     temperature = np.array([230., 255., 280.])
     mu = np.full(3, 28.0)
@@ -25,10 +30,10 @@ def test_transit_kernel_matches_core_at_matched_geometry_and_opacity():
     # Use more wavelengths than layers so an axis swap cannot pass.
     vertical_tau = np.array([[0., 0., 0.], [0.2, 0.5, 2.], [0.3, 0.1, 0.01], [1., 0.05, 0.3]]).T
     expected = fluxes.get_transit_1d(
-        z, dz, z.size, vertical_tau.shape[1], star, mu, kb, amu,
+        z, _core_annulus_widths(z), z.size, vertical_tau.shape[1], star, mu, kb, amu,
         pressure, temperature, column, vertical_tau,
     )
-    atmosphere = PreparedAtmosphere(z, dz, -np.diff(z), pressure, temperature,
+    atmosphere = PreparedAtmosphere(z, -np.diff(z), pressure, temperature,
                                     density, mu, column, density[None], (column / (mu * amu))[None])
     actual = jax.jit(lambda tau: solve_tile(tau, prepare_geometry(atmosphere, star)))(vertical_tau)
     np.testing.assert_allclose(actual, expected, rtol=1e-13)
@@ -131,7 +136,7 @@ def test_transit_matches_core_with_interpolated_opacities(opacity_file, atmosphe
     tau += (continuum["N2-xs"] + n2 * continuum["N2N2"]) * n2 * np.asarray(column.layer_dz)[:, None]
     # Both drivers use the outer level's P/T for the chord density.
     expected = fluxes.get_transit_1d(
-        np.asarray(column.radius), np.asarray(column.level_dz), pressure.size, tau.shape[1],
+        np.asarray(column.radius), _core_annulus_widths(column.radius), pressure.size, tau.shape[1],
         6.957e10, np.asarray(column.layer_mubar), 1.380649e-16, 1.66053906660e-24,
         pressure[:-1] * 1e6, temperature[:-1], np.asarray(column.column_mass), tau,
     )

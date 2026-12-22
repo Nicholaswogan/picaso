@@ -21,7 +21,6 @@ class _OpacityFactors(NamedTuple):
 
 class PreparedAtmosphere(NamedTuple):
     radius: jax.Array
-    level_dz: jax.Array
     layer_dz: jax.Array
     layer_pressure: jax.Array
     layer_temperature: jax.Array
@@ -64,11 +63,6 @@ def prepare_atmosphere(pressure_bar, temperature, mixing, species_mu, radius, ma
     # layer, including levels where the radius integration terminates.
     gravity = gravity_scale / radii**2
     layer_gravity = 0.5 * (gravity[:-1] + gravity[1:])
-    # Retain the transmission convention for level thickness.
-    levels = jnp.arange(pressure.size)
-    dz = jnp.where(levels <= anchor, jnp.pad(thickness, (1, 0)), jnp.pad(thickness, (0, 1)))
-    dz = dz.at[0].set(dz[1])
-    dz = dz.at[-1].set(dz[-2])
     layer_pressure = (jnp.sqrt(pressure_bar[:-1]) * jnp.sqrt(pressure_bar[1:]) * 1e6
                       if scaled else jnp.sqrt(pressure[:-1] * pressure[1:]))
     layer_temperature = 0.5 * (temperature[:-1] + temperature[1:])
@@ -86,6 +80,6 @@ def prepare_atmosphere(pressure_bar, temperature, mixing, species_mu, radius, ma
     else:
         factors = None
         species_column = layer_mixing * column_mass / (layer_mu * _AMU)
-    return PreparedAtmosphere(radii * radius_unit, dz * radius_unit, layer_dz, layer_pressure,
+    return PreparedAtmosphere(radii * radius_unit, layer_dz, layer_pressure,
                               layer_temperature, chord_density, layer_mu, column_mass,
                               layer_mixing * density, species_column, factors)
