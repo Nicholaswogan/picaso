@@ -11,7 +11,8 @@ u = pytest.importorskip("astropy.units")
 pytest.importorskip("virga")
 
 from picaso import justdoit as jdi
-from picaso.experimental_jax import Atmosphere, Clouds, Planet, Star, Radtran, interface
+from picaso.experimental_jax import (Atmosphere, Clouds, Phase, Planet, Radtran, ReflectedSettings,
+                                     Star, Surface, interface)
 
 
 @pytest.fixture
@@ -98,3 +99,97 @@ def test_connection_errors(opacity_file, option):
 def test_spectrum_errors(case, opacity_file, option):
     with pytest.raises(ValueError, match=next(iter(option))):
         case.spectrum(interface.opannection(opacity_file()), calculation="transmission", **option)
+
+
+def test_combined_spectra(case, atmosphere, opacity_file, tmp_path):
+    path = opacity_file("log10_uint16")
+    opacity = interface.opannection(path, opacity_mode="resident")
+    case.approx(raman="pollack", single_phase="OTHG", multi_phase="N=1",
+                toon_coefficients="eddington", delta_eddington=False)
+    set_star(case, opacity, tmp_path, radius=1, radius_unit=u.R_sun, semi_major=1, semi_major_unit=u.au)
+    case.phase_angle(0)
+    reflectance = np.linspace(.1, .6, opacity.nwno)
+    case.surface_reflect(reflectance, opacity.wno)
+    result = case.spectrum(opacity, calculation="transmission+thermal+reflected")
+    assert set(result) == {"wavenumber", "transit_depth", "thermal", "thermal_unit", "effective_temperature",
+                           "albedo", "flux_weighted_geometric_albedo", "fpfs_reflected", "fpfs_thermal",
+                           "fpfs_total"}
+    assert result["thermal_unit"] == "erg/s/(cm^2)/(cm)"
+    assert all(isinstance(v, np.ndarray) for k, v in result.items()
+               if k not in ("thermal_unit", "effective_temperature", "flux_weighted_geometric_albedo"))
+    model = Radtran(path, ["N2", "CO2"])
+    args = Atmosphere(*atmosphere), Planet(1., 1.)
+    surface = Surface(True, reflectance[::-1], 1.e4 / opacity.wno[::-1])
+    settings = ReflectedSettings(single_phase="OTHG", multi_phase="N=1", toon_coefficients="eddington",
+                                 delta_eddington=False, raman="pollack")
+    thermal = np.asarray(model.thermal_spectrum(*args, surface=surface).flux)[::-1]
+    reflected = model.reflected_spectrum(*args, surface=surface, settings=settings, orbital_distance=1.)
+    np.testing.assert_allclose(result["thermal"], thermal, rtol=1.e-12)
+    np.testing.assert_allclose(result["albedo"], reflected.albedo[::-1], rtol=1.e-12)
+    np.testing.assert_allclose(result["fpfs_reflected"], reflected.fpfs[::-1], rtol=1.e-12)
+    star_flux = case.inputs["star"]["flux"]
+    expected = thermal / star_flux * u.R_earth.to(u.R_sun)**2
+    np.testing.assert_allclose(result["fpfs_thermal"], expected, rtol=1.e-12)
+    np.testing.assert_allclose(result["fpfs_total"], expected + reflected.fpfs[::-1], rtol=1.e-12)
+    integral = np.trapezoid(thermal[::-1], 1. / opacity.wno[::-1])
+    assert result["effective_temperature"] == pytest.approx((integral / jdi.SIGMA_SB)**.25)
+    assert result["flux_weighted_geometric_albedo"] == pytest.approx(
+        jdi._flux_weighted_albedo(opacity.wno, result["albedo"], star_flux))
+
+
+@pytest.mark.parametrize("angle,symmetry", [(0., True), (1.2, False)])
+def test_reflected_geometry_and_patchy_clouds(case, atmosphere, opacity_file, tmp_path, angle, symmetry):
+    path = opacity_file()
+    opacity = interface.opannection(path, tile_size=3)
+    set_star(case, opacity, tmp_path)
+    case.phase_angle(angle, num_gangle=6, num_tangle=4, symmetry=symmetry)
+    case.approx(raman="none", tthg_frac=[.8, -.4, 1.], tthg_back=-.3, tthg_forward=.9)
+    p = atmosphere[0]
+    layers = np.sqrt(p[1:] * p[:-1])
+    cloud = pd.DataFrame(dict(pressure=layers, wavenumber=7000., opd=0.2, w0=0.8, g0=0.6))
+    case.clouds(df=cloud, do_holes=True, fhole=.2)
+    result = case.spectrum(opacity)
+    assert isinstance(result["fpfs_reflected"], list)
+    settings = ReflectedSettings(frac_a=.8, frac_b=-.4, frac_c=1., constant_back=-.3, constant_forward=.9)
+    ones = np.ones((4, 1))
+    expected = Radtran(path, ["N2", "CO2"]).reflected_spectrum(
+        Atmosphere(*atmosphere), Planet(1., 1.), phase=Phase(angle, 6, 4), settings=settings,
+        clouds=Clouds([1.], layers, ones*.2, ones*.8, ones*.6, hole_fraction=.2))
+    np.testing.assert_allclose(result["albedo"], expected.albedo[::-1], rtol=1.e-11)
+
+
+def test_no_star(case, atmosphere, opacity_file):
+    path = opacity_file()
+    case.setup_nostar()
+    result = case.spectrum(interface.opannection(path))
+    expected = Radtran(path, ["N2", "CO2"]).thermal_spectrum(Atmosphere(*atmosphere), Planet(1., 1.))
+    np.testing.assert_allclose(result["thermal"], expected.flux[::-1], rtol=1.e-12)
+    assert isinstance(result["fpfs_thermal"], list)
+
+
+@pytest.mark.parametrize("option", [dict(rt_method="SH"), dict(get_lvl_flux=True),
+                                    dict(integrated_energy=True), dict(raman="oklopcic")])
+def test_approx_errors(case, opacity_file, option):
+    case.approx(**option)
+    case.phase_angle(0)
+    with pytest.raises(ValueError, match=next(iter(option))):
+        case.spectrum(interface.opannection(opacity_file()))
+
+
+def test_unsupported_geometry(case, opacity_file):
+    opacity = interface.opannection(opacity_file())
+    case.phase_angle(0, num_gangle=12)
+    with pytest.raises(ValueError, match="phase_angle"):
+        case.spectrum(opacity)
+    case.phase_angle(0, num_gangle=6, num_tangle=4)
+    with pytest.raises(ValueError, match="phase_angle"):
+        case.spectrum(opacity, calculation="thermal")
+
+
+def test_missing_inputs(case, opacity_file):
+    opacity = interface.opannection(opacity_file())
+    with pytest.raises(ValueError, match="stellar radius"):
+        case.spectrum(opacity, calculation="transmission")
+    case.gravity(gravity=980., gravity_unit=u.cm / u.s**2)
+    with pytest.raises(ValueError, match="radius and mass"):
+        case.spectrum(opacity, calculation="thermal")

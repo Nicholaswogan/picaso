@@ -9,7 +9,7 @@ from .. import justdoit as jdi
 from ..atmsetup import is_gas_species, normalize_exclude_mol
 from ..opacity_hdf5 import OpacityFile
 from ..wavelength import regrid
-from . import (Atmosphere, Clouds, Planet, Radtran, Star,
+from . import (Atmosphere, Clouds, Phase, Planet, Radtran, ReflectedSettings, Star, Surface,
                _M_EARTH_CGS, _R_EARTH_CGS, _R_SUN_CGS)
 
 
@@ -75,14 +75,28 @@ class _Connection:
     def _picaso_spectrum(self, bundle, *, dimension, calculation, full_output, plot_opacity, as_dict):
         inputs = bundle.inputs
         _validate(inputs, dimension, full_output, plot_opacity, as_dict)
-        if calculation != "transmission":
-            raise ValueError("JAX currently supports calculation='transmission'")
+        requested = set(calculation.split("+"))
+        if not requested <= {"transmission", "thermal", "reflected"}:
+            raise ValueError("Use transmission, thermal, reflected or a '+' combination")
 
         planet = _planet(inputs["planet"])
         star = inputs["star"]
         radius = star.get("radius")
-        if radius is None or radius == "nostar" or not np.isfinite(radius) or radius <= 0:
+        if "transmission" in requested and not _positive(radius):
             raise ValueError("Transmission requires a positive stellar radius from star()")
+        scattering = bool(requested & {"thermal", "reflected"})
+        if scattering:
+            phase = _phase(inputs, requested)
+            surface = _surface(inputs, self._wavelength)
+            if radius != "nostar":
+                if not np.array_equal(star.get("wno"), self.wno):
+                    raise ValueError("Run star() with this opacity grid before computing a spectrum")
+                if star.get("flux_unit") == "ergs cm^{-2} s^{-1}":
+                    raise ValueError("Rerun star() with integrated_energy=False")
+        if "reflected" in requested:
+            if radius == "nostar":
+                raise ValueError("Reflected light requires star()")
+            settings = _reflected_settings(inputs["approx"]["rt_params"])
 
         profile = inputs["atmosphere"]["profile"]
         species = _species(profile)
@@ -92,15 +106,100 @@ class _Connection:
         exclusions = normalize_exclude_mol(inputs["atmosphere"]["exclude_mol"])
         exclude_mol = {name: [kind for kind, flag in flags.items() if flag]
                        for name, flags in exclusions.items() if any(flags.values())}
-        transit = model.transmission_spectrum(
-            atmosphere, planet, star=Star(radius / _R_SUN_CGS), clouds=clouds,
-            exclude_mol=exclude_mol or None, tile_size=self._tile_size,
-        )
-        depth = np.asarray(transit.transit_depth)[::-1].copy()
-        tlse = star.get("tlse")
-        if tlse is not None:
-            depth *= np.interp(self.wno, tlse["wno"], tlse["epsilon"])
-        return {"wavenumber": self.wno.copy(), "transit_depth": depth}
+        options = dict(clouds=clouds, exclude_mol=exclude_mol or None, tile_size=self._tile_size)
+        result = {"wavenumber": self.wno.copy()}
+        if "transmission" in requested:
+            transit = model.transmission_spectrum(atmosphere, planet, star=Star(radius / _R_SUN_CGS),
+                                                  **options)
+            depth = np.asarray(transit.transit_depth)[::-1].copy()
+            tlse = star.get("tlse")
+            if tlse is not None:
+                depth *= np.interp(self.wno, tlse["wno"], tlse["epsilon"])
+            result["transit_depth"] = depth
+        if "thermal" in requested:
+            thermal = model.thermal_spectrum(atmosphere, planet, surface=surface, **options)
+            _thermal_outputs(result, thermal.flux, inputs)
+        if "reflected" in requested:
+            reflected = model.reflected_spectrum(atmosphere, planet, surface=surface, phase=phase,
+                                                 settings=settings, **options)
+            _reflected_outputs(result, reflected.albedo, inputs)
+        if all(isinstance(result.get(key), np.ndarray) for key in ("fpfs_thermal", "fpfs_reflected")):
+            result["fpfs_total"] = result["fpfs_thermal"] + result["fpfs_reflected"]
+        return result
+
+
+def _positive(value):
+    return value is not None and value != "nostar" and np.isfinite(value) and value > 0
+
+
+def _phase(inputs, requested):
+    # A symmetry-reduced PICASO geometry stores the original counts separately.
+    geometry = inputs["disco"]
+    geometry = geometry.get("full_geometry", geometry)
+    ng, nt = geometry["num_gangle"], geometry["num_tangle"]
+    angle = inputs["phase_angle"]
+    if angle == 0 and (ng, nt) == (5, 1):
+        return None
+    if "thermal" in requested:
+        raise ValueError("JAX thermal emission requires the default phase_angle(0) quadrature")
+    if ng < 2 or nt < 2:
+        raise ValueError("Use phase_angle(0) or a reflected grid with num_gangle and num_tangle >= 2")
+    return Phase(angle, ng, nt)
+
+
+def _surface(inputs, wavelength):
+    hard = bool(inputs.get("hard_surface", False))
+    reflectance = np.asarray(inputs.get("surface_reflect", 0.))
+    if reflectance.ndim == 0:
+        return Surface(hard, reflectance)
+    if reflectance.shape != wavelength.shape:
+        raise ValueError("Set surface_reflect on the selected opacity grid")
+    if np.all(reflectance == reflectance[0]):
+        return Surface(hard, reflectance[0])
+    return Surface(hard, reflectance[::-1], wavelength)
+
+
+def _reflected_settings(params):
+    common, toon = params["common"], params["toon"]
+    tthg = common["TTHG_params"]
+    a, b, c = tthg["fraction"]
+    return ReflectedSettings(
+        single_phase=jdi.single_phase_options(False)[toon["single_phase"]],
+        multi_phase=jdi.multi_phase_options(False)[toon["multi_phase"]],
+        toon_coefficients=jdi.toon_phase_coefficients(False)[toon["toon_coefficients"]],
+        delta_eddington=common["delta_eddington"],
+        frac_a=a, frac_b=b, frac_c=c, constant_back=tthg["constant_back"],
+        constant_forward=tthg["constant_forward"], raman=jdi.raman_options()[common["raman"]],
+    )
+
+
+def _thermal_outputs(result, flux, inputs):
+    # Use the already binned stellar flux and CGS radii from star() and gravity().
+    star = inputs["star"]
+    thermal = np.asarray(flux)[::-1].copy()
+    result["thermal"] = thermal
+    result["thermal_unit"] = "erg/s/(cm^2)/(cm)"
+    integral = jdi._trapz(thermal[::-1], x=1 / result["wavenumber"][::-1])
+    result["effective_temperature"] = (integral / jdi.SIGMA_SB)**0.25
+    if star["radius"] == "nostar":
+        result["fpfs_thermal"] = ["No star mode for Brown Dwarfs was used"]
+    elif _positive(star["radius"]):
+        ratio = inputs["planet"]["radius"] / star["radius"]
+        result["fpfs_thermal"] = thermal / star["flux"] * ratio**2
+    else:
+        result["fpfs_thermal"] = ["Stellar radius not supplied. Add radius to star()."]
+
+
+def _reflected_outputs(result, albedo, inputs):
+    star = inputs["star"]
+    result["albedo"] = np.asarray(albedo)[::-1].copy()
+    result["flux_weighted_geometric_albedo"] = jdi._flux_weighted_albedo(
+        result["wavenumber"], result["albedo"], star["flux"])
+    if _positive(star["semi_major"]):
+        ratio = inputs["planet"]["radius"] / star["semi_major"]
+        result["fpfs_reflected"] = result["albedo"] * ratio**2
+    else:
+        result["fpfs_reflected"] = ["Semi-major axis not supplied. Add semi_major to star()."]
 
 
 def _validate(inputs, dimension, full_output, plot_opacity, as_dict):
@@ -115,6 +214,8 @@ def _validate(inputs, dimension, full_output, plot_opacity, as_dict):
         raise ValueError("JAX requires get_lvl_flux=False and integrated_energy=False")
     if approx["rt_method"] != "toon" or approx["rt_params"]["common"]["stream"] != 2:
         raise ValueError("JAX requires rt_method='toon' and stream=2")
+    if approx["rt_params"]["common"]["raman"] == 0:
+        raise ValueError("JAX requires raman='none' or 'pollack'")
     if inputs.get("test_mode"):
         raise ValueError("JAX does not support test_mode")
 
