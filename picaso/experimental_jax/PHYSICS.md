@@ -42,3 +42,27 @@ light. Recheck these differences when updating the core base.
 Matched-input tests isolate individual calculations. They do not establish
 identical end-to-end spectra for the same user profile. Check grid convergence
 and analytic limits separately before attributing residuals to a solver.
+
+## Numerical limits and validation
+
+- **Transmission.** Refining the pressure grid changes both the hydrostatic
+  solution and the chord integration. Check convergence in transit-depth ppm
+  at the wavelengths of interest. Agreement between precisions alone cannot
+  establish adequate vertical resolution.
+- **Thermal emission.** A temperature jump across an optically thin layer
+  makes the Planck slope per unit optical depth large. JAX shifts the Toon
+  homogeneous modes when matching layer boundaries, then restores them for
+  the angular integral. This preserves the transfer equations while avoiding
+  cancellation in the interface solve. The transparent-layer limit in
+  `test_thermal.py` checks flux and its optical depth derivative.
+- **Reflected energy.** For a Lambert surface behind pure absorption,
+  `test_reflected.py` checks the phase integral against the product of
+  incident and outgoing hemispheric transmission. With multiple scattering,
+  core and JAX Toon can both depart from exact energy conservation. For
+  example, six equal layers with total vertical optical depth one above a
+  white Lambert surface returned about 0.952 of the incident power for
+  Rayleigh scattering and 0.972 for isotropic clouds. These used scattering
+  albedos 0.99999 and 1 − 10⁻⁸ respectively, the default two-stream settings,
+  32 × 32 disk nodes and 32 Gauss–Legendre nodes in cosine of phase.
+  Doubling the disk order from 16 to 32 changed either fraction by less
+  than 0.0001. Use these values only to diagnose the shared limitation.
