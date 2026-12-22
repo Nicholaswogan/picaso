@@ -1,4 +1,37 @@
-"""Optional bridge from PICASO input bundles to the standalone JAX solvers."""
+"""Run single-atmosphere PICASO spectra with the experimental JAX solvers.
+
+Install PICASO and JAX and configure PICASO reference data. Set
+``JAX_ENABLE_X64=1`` before starting Python for the default float64 mode.
+For example, with a pandas profile containing pressure in bar, temperature
+in kelvin and gas volume mixing ratios, and a local stellar spectrum::
+
+    import astropy.units as u
+    import picaso.justdoit as jdi
+    from picaso.experimental_jax import interface
+
+    case = jdi.inputs()
+    case.gravity(radius=1, radius_unit=u.R_earth, mass=1, mass_unit=u.M_earth)
+    case.atmosphere(df=profile)
+    case.approx(raman="none")
+    case.phase_angle(0)
+    with interface.opannection(filename_db="opacities.h5") as opacity:
+        case.star(opacity, filename="star.txt", w_unit="um", f_unit="erg / (s cm3)",
+                  radius=1, radius_unit=u.R_sun, semi_major=1, semi_major_unit=u.au)
+        transit = case.spectrum(opacity, calculation="transmission")
+        light = case.spectrum(opacity, calculation="reflected+thermal")
+
+All spectra are NumPy arrays in increasing ``wavenumber`` (cm^-1) order.
+Transmission returns ``transit_depth``. Thermal emission returns ``thermal``,
+``thermal_unit``, ``effective_temperature`` and ``fpfs_thermal``. Reflected light
+returns ``albedo``, ``flux_weighted_geometric_albedo`` and ``fpfs_reflected``.
+Unavailable ratios are lists of messages, as in PICASO. Combined spectra
+include ``fpfs_total`` when both ratios are available.
+
+Use the default phase_angle(0) for thermal emission. Reflected light also
+accepts general phase angles with both quadrature counts at least two.
+The adapter uses the bundle's effective Raman setting (none or Pollack).
+Use Radtran directly for gradients, batching and JAX arrays.
+"""
 
 import warnings
 
@@ -20,8 +53,11 @@ def opannection(filename_db, *, wave_range=None, method="resampled", resample=1,
 
     Supply a v2 HDF5 file and optionally a PICASO wave_range in microns
     (exclusive endpoints). Both opacity tables use linear interpolation
-    of log opacity. Device, precision, opacity_mode and tile_size follow
-    Radtran. The model is created on the first spectrum call and reused
+    of log opacity. CPU execution defaults to streamed opacities. Choose
+    opacity_mode="streamed_cached" to reuse HDF5 caches or "resident" to
+    preload the selected tables. GPU execution requires resident opacities
+    and selects them automatically with device="gpu". Set precision="float32"
+    for single precision. The model is created on the first call and reused
     while the set of atmospheric species is unchanged. Use close() or a
     context manager to release it.
     """
@@ -75,7 +111,7 @@ class _Connection:
     def _picaso_spectrum(self, bundle, *, dimension, calculation, full_output, plot_opacity, as_dict):
         inputs = bundle.inputs
         _validate(inputs, dimension, full_output, plot_opacity, as_dict)
-        requested = set(calculation.split("+"))
+        requested = {name.strip() for name in calculation.split("+")}
         if not requested <= {"transmission", "thermal", "reflected"}:
             raise ValueError("Use transmission, thermal, reflected or a '+' combination")
 
@@ -134,10 +170,12 @@ def _positive(value):
 
 def _phase(inputs, requested):
     # A symmetry-reduced PICASO geometry stores the original counts separately.
+    angle = inputs.get("phase_angle")
+    if angle is None or np.ndim(angle) != 0:
+        raise ValueError("Supply one phase with phase_angle() for a 1D spectrum")
     geometry = inputs["disco"]
     geometry = geometry.get("full_geometry", geometry)
     ng, nt = geometry["num_gangle"], geometry["num_tangle"]
-    angle = inputs["phase_angle"]
     if angle == 0 and (ng, nt) == (5, 1):
         return None
     if "thermal" in requested:
@@ -214,7 +252,7 @@ def _validate(inputs, dimension, full_output, plot_opacity, as_dict):
         raise ValueError("JAX requires get_lvl_flux=False and integrated_energy=False")
     if approx["rt_method"] != "toon" or approx["rt_params"]["common"]["stream"] != 2:
         raise ValueError("JAX requires rt_method='toon' and stream=2")
-    if approx["rt_params"]["common"]["raman"] == 0:
+    if jdi.raman_options()[approx["rt_params"]["common"]["raman"]] not in ("none", "pollack"):
         raise ValueError("JAX requires raman='none' or 'pollack'")
     if inputs.get("test_mode"):
         raise ValueError("JAX does not support test_mode")

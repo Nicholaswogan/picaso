@@ -16,14 +16,23 @@ light. Recheck these differences when updating the core base.
 | Thermal cloud scattering | Core Toon receives the cloud asymmetry directly. JAX uses `g_cloud × S_cloud / (S_cloud + S_ray)`, where S denotes scattering optical depth. Rayleigh has zero first moment. A vanishing cloud must leave the clear flux independent of its asymmetry. | `test_core_parity.py` feeds the mixture moment to core Toon. `test_thermal.py` checks zero and nearly zero cloud depth. |
 | Reflected delta-Eddington correction | Core removes a forward fraction `g_cloud²` from the mixture. Following [Batalha et al. (2019), Eq. 12](https://arxiv.org/pdf/1904.09355#page=5), JAX uses `g_mix = f_cloud × g_cloud` where `f_cloud` is the cloud share of scattering. The forward fraction is `g_mix²` and the corrected diffuse moment is `g_mix / (1 + g_mix)`. Direct single scattering retains `g_cloud`. See [#454](https://github.com/natashabatalha/picaso/issues/454). | `test_reflected.py` checks the thin-cloud limit and compares Toon at matched optical properties. |
 
+## Defaults and the PICASO interface
+
+Both entry points use the same JAX physics described above. The optional
+[`interface.opannection`](interface.py) accepts a PICASO input bundle through
+`case.spectrum()`. Match these choices when comparing spectra.
+
+| Choice | Native JAX | PICASO interface |
+| --- | --- | --- |
+| Opacity lookup | Linear interpolation of log opacity in inverse temperature and, for molecules, log pressure. Nearest lookup would give zero opacity derivatives inside each cell. | Same. Set `query_method="linear"` on an ordinary PICASO connection for comparison. |
+| Reflected Raman | Off by default. Explicit Pollack stays on as composition varies, avoiding a discontinuous switch during differentiation. | Uses the bundle's setting. PICASO starts with Pollack and can turn it off when H₂ is absent or falls below 70% at any level. For a fixed choice, call `approx(raman=...)` after `atmosphere()` with all desired approximations. |
+| Cloud interpolation | Linear in wavelength. | Linear in wavenumber as in PICASO. To compare, interpolate the cloud properties onto the opacity grid in wavenumber before using the native API. |
+| Spectral grid | Increasing wavelength in µm, including exact range endpoints. | Increasing wavenumber in cm⁻¹, excluding exact `wave_range` endpoints. |
+
 ## Shared conventions worth preserving
 
 - Use gravity at both bounding radii for the layer average. Report thermal
   flux at the top level. Both agree with the core reference above.
-- HDF5 v2 lookup interpolates log opacity in inverse temperature and, for
-  molecules, log pressure. Reverse the core spectral order for comparison
-  with increasing JAX wavelength. Compare the same Raman setting. The only
-  optional Raman correction in this PR is Pollack.
 - For layer pressure difference ΔP, mean gravity g and mean particle mass m,
   the number column is N = ΔP / (g m). Cross sections multiply the absorber
   column xᵢ N. For ordinary collision-induced absorption (CIA), multiply by

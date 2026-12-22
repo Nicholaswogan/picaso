@@ -170,3 +170,27 @@ def test_transit_matches_core_with_interpolated_opacities(opacity_file, atmosphe
         pressure[:-1] * 1e6, temperature[:-1], np.asarray(column.column_mass), tau,
     )
     np.testing.assert_allclose(result.transit_depth, expected[::-1], rtol=2e-13)
+
+
+def test_native_defaults(opacity_file, atmosphere):
+    """Pin the 1D defaults independently of the optional PICASO adapter."""
+    from picaso.experimental_jax import ReflectedSettings
+
+    model = Radtran(opacity_file(), ["N2", "CO2"])
+    planet, star = Planet(1., 1.), Star(1.)
+    default = Atmosphere(*atmosphere)
+    explicit = Atmosphere(*atmosphere, reference_pressure=1.)
+    surface = Surface(hard_surface=False, reflectance=0.)
+    settings = ReflectedSettings(single_phase="TTHG_ray", multi_phase="N=2",
+                                 toon_coefficients="quadrature", delta_eddington=True,
+                                 frac_a=1., frac_b=-1., frac_c=2., constant_back=-.5,
+                                 constant_forward=1., raman="none")
+    assert ReflectedSettings() == settings
+    for solver, required, options in (
+        (model.transmission_spectrum, dict(star=star), {}),
+        (model.thermal_spectrum, {}, dict(surface=surface)),
+        (model.reflected_spectrum, {}, dict(surface=surface, phase=None, settings=settings)),
+    ):
+        actual = solver(default, planet, **required)
+        expected = solver(explicit, planet, **required, clouds=None, exclude_mol=None, **options)
+        np.testing.assert_array_equal(actual[1], expected[1])

@@ -1,7 +1,5 @@
 """Exercise the optional interface through PICASO's public inputs API."""
 
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -16,10 +14,7 @@ from picaso.experimental_jax import (Atmosphere, Clouds, Phase, Planet, Radtran,
 
 
 @pytest.fixture
-def case(monkeypatch, tmp_path, atmosphere):
-    reference = str(Path(__file__).resolve().parents[2] / "reference")
-    monkeypatch.setenv("picaso_refdata", reference)
-    monkeypatch.setattr(jdi, "__refdata__", reference)
+def case(atmosphere):
     p, t, mixing = atmosphere
     bundle = jdi.inputs()
     bundle.gravity(radius=1, radius_unit=u.R_earth, mass=1, mass_unit=u.M_earth)
@@ -244,3 +239,27 @@ def test_gpu_interface(case, atmosphere, opacity_file, tmp_path):
             assert opacity._model.device.platform == device
     for key in ("transit_depth", "thermal", "albedo"):
         np.testing.assert_allclose(results[0][key], results[1][key], rtol=1.e-10)
+
+
+def test_stellar_setup_errors(case, opacity_file, tmp_path):
+    path = opacity_file()
+    opacity = interface.opannection(path)
+    case.approx(raman="oklopcic")
+    with pytest.raises(ValueError, match="before star"):
+        set_star(case, opacity, tmp_path)
+    case.approx(raman="none")
+    set_star(case, opacity, tmp_path)
+    other = interface.opannection(path, wave_range=(.5, 2.))
+    with pytest.raises(ValueError, match="opacity grid"):
+        case.spectrum(other, calculation="thermal")
+
+
+def test_invalid_inputs(case, opacity_file):
+    opacity = interface.opannection(opacity_file())
+    case.inputs["star"]["radius"] = u.R_sun.to(u.cm)
+    case.inputs["atmosphere"]["profile"].loc[0, "N2"] = -1
+    with pytest.raises(ValueError, match="mixing ratios"):
+        case.spectrum(opacity, calculation="transmission")
+    case.inputs["calculation"] = "climate"
+    with pytest.raises(ValueError, match="climate"):
+        case.spectrum(opacity, calculation="transmission")
