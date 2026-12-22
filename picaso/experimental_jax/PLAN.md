@@ -9,6 +9,10 @@ automatic differentiation, CPU resident and streamed execution, and GPU
 resident execution. Keep JAX optional and standalone spectra independent
 of the main PICASO reference-data directory.
 
+Also support single-atmosphere forward calculations through PICASO's
+existing `inputs.spectrum()` workflow with an opt-in JAX opacity connection.
+Both interfaces use the same JAX solvers.
+
 Preserve core PICASO's physical assumptions and discretizations where practical.
 Allow demonstrated bug fixes and justified numerical reformulations for JAX.
 Discuss new physical models or changes to quadrature separately. Record each
@@ -16,9 +20,9 @@ intentional difference, its rationale and its validation in [PHYSICS.md](PHYSICS
 and review that list when preparing the PR.
 
 Defer correlated-k, full Raman redistribution and a custom bounded streaming
-cache. Evaluate simple reuse of HDF5's built-in chunk cache during performance
-testing. Longer-term goals include 3D atmospheres, climate calculations and
-integration with the main interface.
+cache. CPU streaming can already reuse HDF5's built-in chunk caches through
+`streamed_cached`. Longer-term goals include 3D atmospheres and climate
+calculations.
 
 | Target | First PR behavior | Success criterion |
 | --- | --- | --- |
@@ -28,7 +32,7 @@ integration with the main interface.
 Wavelength parallelism on multiple CPU cores is desirable. Evaluate it after
 establishing the single-core baseline, using the same numerical kernels.
 
-## Integration with core PICASO
+## Scientific alignment with core PICASO
 
 The standalone experimental Numba package has been retired. Core PICASO
 continues to use its production Numba kernels. JAX validation uses analytic
@@ -47,11 +51,92 @@ solutions, independent numerical checks and core PICASO directly.
    and continua, with log pressure for molecules. Compare off-grid
    spectra with core PICASO after reversing its spectral order.
 
+### Native JAX defaults
+
+Use the effective defaults of the corresponding 1D PICASO workflows as
+the starting point for native `Radtran` calls. Follow them unless there
+is a specific scientific, numerical or usability reason to differ.
+Review these choices independently of the adapter.
+
+- Check the reference configuration, method defaults and changes made by
+  atmosphere and stellar setup. Compare reference pressure, opacity
+  interpolation, surface and cloud assumptions, phase quadrature, Toon
+  coefficients, phase functions, delta-Eddington scaling and Raman treatment.
+- **Raman scattering.** Keep `raman="none"` as the native default and
+  make `"pollack"` an explicit choice. Keep that choice fixed as abundances
+  vary. PICASO's 70% H₂ threshold would introduce a discontinuous switch
+  in the forward model during differentiation and retrievals.
+- **Opacity interpolation.** Keep linear interpolation of log opacity
+  in inverse temperature and, for molecular tables, log pressure.
+  Nearest-neighbor lookup gives zero opacity derivatives within each
+  grid cell and jumps at selection boundaries.
+- Keep native defaults self-contained. Verify them with small tests that
+  omit the relevant arguments and compare against explicit reference
+  settings. Document intentional scientific differences in [PHYSICS.md](PHYSICS.md),
+  including those needed for differentiation. Keep JAX execution choices
+  such as device, opacity residency and tiling separate from this audit.
+
+## Optional PICASO interface
+
+Keep the native API in `picaso.experimental_jax`. Put the connection,
+validation and conversions in `picaso/experimental_jax/interface.py`.
+Users opt in explicitly, for example with an existing PICASO input bundle.
+
+```python
+from picaso.experimental_jax import interface
+
+opacity = interface.opannection(filename_db="opacities.h5", device="cpu")
+result = case.spectrum(opacity, calculation="transmission")
+```
+
+### Imports and dispatch
+
+- Do not import or re-export `interface` or `opannection` from
+  `experimental_jax/__init__.py`. A standalone `Radtran` calculation must
+  keep working with the current lightweight dependencies, without
+  `justdoit`, its additional packages or PICASO reference data.
+- Keep the existing `justdoit.opannection` and ordinary PICASO execution
+  independent of JAX. Importing even a submodule of `experimental_jax`
+  initializes its parent package, so avoid such imports in `justdoit.py`.
+- Add a small early dispatch in `justdoit.picaso` before it reads
+  solver-specific opacity attributes. Prefer a private method on the
+  connection that accepts the bundle and requested options. Connections
+  without that method follow the existing path. Keep all JAX-specific
+  logic in the adapter.
+
+### Supported workflow
+
+- Start with resampled HDF5 v2, one 1D atmosphere per call and ordinary
+  spectrum dictionaries. Implement transmission first, then Toon thermal
+  emission and reflected light. Support the native CPU and GPU opacity
+  modes and precision choices. Use the native API for batching, external
+  `jax.jit`, gradients and device-resident results.
+- Expose the selected spectral grid (`wno`, `nwno`) at connection setup.
+  Check what `inputs.star()` and `inputs.spectrum()` need before they
+  reach dispatch. Construct `Radtran` once the profile supplies the species.
+  Reuse it across compatible calls, including changes to temperatures and
+  abundances. Handle species changes explicitly, keep mixing ratios aligned
+  with the model's species order and release cached datasets on close.
+- Translate the pressure grid, radius at the reference pressure, mass, stellar inputs,
+  clouds, surface, phase geometry, opacity exclusions and supported RT
+  settings. Preserve the requested treatment, including patchy clouds and
+  Pollack Raman where applicable. Keep conversions outside numerical kernels.
+- Return NumPy arrays in PICASO's increasing wavenumber order with matching
+  units and keys such as `wavenumber`, `transit_depth`, `thermal` and
+  `albedo`. Include planet-to-star ratios where inputs allow. Document
+  the supported keys for each calculation.
+- Reject unsupported requests with a clear error naming the option and
+  supported alternatives. Examples include 3D, climate, correlated-k,
+  spherical harmonics, full Raman redistribution, level fluxes, opacity
+  plots and full atmospheric diagnostics. Never silently change the
+  physics or fall back to another solver.
+
 ## Contribution boundaries
 
 Keep changes within these paths:
 
 - `picaso/experimental_jax/`
+- `picaso/justdoit.py` for the minimal connection dispatch in `picaso()` only
 - `tests/experimental_jax/`
 - `.github/workflows/experimental-jax.yml`
 
@@ -104,7 +189,7 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
   wavelength tile size configurable, and use evidence across hardware,
   precisions, and workloads before changing a general default.
 
-### Spectrum interface
+### Native JAX spectrum interface
 
 - Use explicit solver methods such as
   `radtran.transmission_spectrum(atmosphere, planet, star=star)`. Return
@@ -187,15 +272,19 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
 
 ## Remaining stages for the first PR
 
-1. **Performance and memory.** Benchmark forward and differentiated spectra
-   across CPU and GPU, single and batched, including CPU streaming. Measure
-   compilation, warmed runtime and peak memory. Consider retaining HDF5
-   dataset handles only if the benefit justifies the memory and complexity.
-   Review portable defaults and tuning guidance.
-2. **Usability and documentation.** Review the public API, optional dependencies
-   and installation. Provide spectrum and differentiable retrieval examples,
-   explain scientific conventions and limitations, and prepare upstream CI.
-3. **PR preparation.** Reconcile HDF5 review changes and synchronize with
+1. **Defaults and compatibility audit.** First compare native JAX defaults
+   with the corresponding PICASO workflows and review any discrepancies.
+   Then map adapter inputs, supported options and output conventions,
+   including how to handle unsupported defaults.
+2. **Transmission.** Implement the connection, dispatch and 1D transmission.
+   Verify import isolation, input conversion, output ordering and model reuse.
+3. **Thermal and reflected light.** Add supported settings and outputs.
+   Validate stellar inputs, surfaces, clouds, phase geometry and errors.
+4. **Usability and documentation.** Review both APIs, optional dependencies
+   and installation. Provide equivalent spectrum examples, a native
+   differentiable retrieval example, tuning guidance and scientific
+   limitations. Prepare upstream CI.
+5. **PR preparation.** Reconcile HDF5 review changes and synchronize with
    upstream dev. Review the complete diff, decide whether to curate submission
    history, and prepare a validation report and PR description.
 
@@ -204,6 +293,14 @@ Include an AI co-author trailer in each commit made by an AI. For Codex, use
 Keep standard JAX tests under `tests/experimental_jax/`. They run without
 external opacity files using analytic cases and small generated fixtures.
 Run the CPU suite in GitHub Actions and GPU checks on demand.
+
+Test import isolation in fresh Python processes. Run a native spectrum
+without the adapter's extra dependencies or reference data. Verify that
+ordinary PICASO works without JAX in its own environment. Keep tests that
+require the full PICASO installation separate from lightweight native tests.
+Compare `case.spectrum()` with direct `Radtran` calls on matched inputs,
+including units, spectral order and dictionary keys. Check unsupported
+options and verify repeated calls reuse compiled kernels and resident tables.
 
 Develop extended validation locally with a user-supplied HDF5 file. Record
 required species, wavelength and pressure-temperature coverage for each case.
