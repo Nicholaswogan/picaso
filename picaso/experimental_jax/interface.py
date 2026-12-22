@@ -8,7 +8,7 @@ import numpy as np
 from .. import justdoit as jdi
 from ..atmsetup import is_gas_species, normalize_exclude_mol
 from ..opacity_hdf5 import OpacityFile
-from ..wavelength import regrid
+from .opacity_kernels import _WavenumberGrid
 from . import (Atmosphere, Clouds, Phase, Planet, Radtran, ReflectedSettings, Star, Surface,
                _M_EARTH_CGS, _R_EARTH_CGS, _R_SUN_CGS)
 
@@ -102,7 +102,7 @@ class _Connection:
         species = _species(profile)
         model = self._get_model(species)
         atmosphere = _atmosphere(profile, model.species, inputs["approx"]["p_reference"])
-        clouds = _clouds(inputs["clouds"], atmosphere.pressures, self.wno, self._wavelength)
+        clouds = _clouds(inputs["clouds"], atmosphere.pressures, scattering)
         exclusions = normalize_exclude_mol(inputs["atmosphere"]["exclude_mol"])
         exclude_mol = {name: [kind for kind, flag in flags.items() if flag]
                        for name, flags in exclusions.items() if any(flags.values())}
@@ -258,7 +258,7 @@ def _atmosphere(profile, species, reference):
     return Atmosphere(p, t, mixing, reference)
 
 
-def _clouds(config, pressure, wno, wavelength):
+def _clouds(config, pressure, scattering):
     profile = config["profile"]
     if profile is None:
         if config.get("do_holes"):
@@ -267,21 +267,22 @@ def _clouds(config, pressure, wno, wavelength):
 
     grid = np.asarray(config["wavenumber"])
     layers = np.sqrt(pressure[:-1] * pressure[1:])
+    shape = layers.size, grid.size
     if grid.ndim != 1 or not grid.size or not np.all(np.diff(grid) > 0):
         raise ValueError("Cloud wavenumbers must be increasing")
+    if "wavenumber" in profile and not np.all(np.asarray(profile["wavenumber"]).reshape(shape) == grid):
+        raise ValueError("Each layer must use the same cloud wavenumbers")
     if "pressure" in profile and not np.allclose(
-            np.asarray(profile["pressure"]).reshape(layers.size, grid.size), layers[:, None], rtol=1e-6):
+            np.asarray(profile["pressure"]).reshape(shape), layers[:, None], rtol=1e-6, atol=0):
         raise ValueError("Cloud pressures must match the atmospheric layer pressures")
 
     def field(name):
-        data = np.asarray(profile[name], dtype=float).reshape(layers.size, grid.size)
-        # PICASO interpolates in wavenumber. Reversing first would instead
-        # give native JAX's linear interpolation in wavelength.
-        if not np.array_equal(grid, wno):
-            data = regrid(data, grid, wno)
-        return data[:, ::-1]
+        return np.asarray(profile[name], dtype=float).reshape(shape)
 
     patch = {}
     if config.get("do_holes"):
         patch = dict(hole_fraction=config["fhole"], hole_opacity_scale=config["fthin_cld"])
-    return Clouds(wavelength, layers, field("opd"), field("w0"), field("g0"), **patch)
+    # Keep the original layer-by-cloud grid. Interpolate in wavenumber a
+    # tile at a time, without allocating full-resolution cloud matrices.
+    return Clouds(_WavenumberGrid(grid), layers, field("opd"),
+                  field("w0") if scattering else None, field("g0") if scattering else None, **patch)

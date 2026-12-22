@@ -193,3 +193,54 @@ def test_missing_inputs(case, opacity_file):
     case.gravity(gravity=980., gravity_unit=u.cm / u.s**2)
     with pytest.raises(ValueError, match="radius and mass"):
         case.spectrum(opacity, calculation="thermal")
+
+
+def test_cloud_grid_stays_compact(case, atmosphere, opacity_file, tmp_path):
+    p = atmosphere[0]
+    layers = np.sqrt(p[1:] * p[:-1])
+    grid = np.array([5500., 15000.])
+    df = pd.DataFrame(dict(pressure=np.repeat(layers, 2), wavenumber=np.tile(grid, 4),
+                           opd=np.tile([.01, .3], 4), w0=np.tile([.3, .8], 4), g0=np.tile([.5, .7], 4)))
+    case.clouds(df=df, do_holes=True, fhole=.25, fthin_cld=.1)
+    cloud = interface._clouds(case.inputs["clouds"], p, scattering=True)
+    assert cloud.opd.shape == (4, 2)
+
+    path = opacity_file()
+    opacity = interface.opannection(path, tile_size=3)
+    case.phase_angle(0)
+    set_star(case, opacity, tmp_path)
+    result = case.spectrum(opacity, calculation="thermal+reflected")
+
+    def regridded(field):
+        return np.tile(np.interp(opacity.wno[::-1], grid, df[field].values[:2]), (4, 1))
+
+    native = Radtran(path, ["N2", "CO2"], opacity_mode="resident")
+    clouds = Clouds(native.wavelength, layers, regridded("opd"), regridded("w0"), regridded("g0"), .25, .1)
+    args = Atmosphere(*atmosphere), Planet(1., 1.)
+    expected = native.thermal_spectrum(*args, clouds=clouds)
+    np.testing.assert_allclose(result["thermal"], expected.flux[::-1], rtol=1.e-11)
+    reflected = native.reflected_spectrum(*args, clouds=clouds)
+    np.testing.assert_allclose(result["albedo"], reflected.albedo[::-1], rtol=1.e-11)
+
+
+def test_gpu_interface(case, atmosphere, opacity_file, tmp_path):
+    import jax
+    try:
+        jax.devices("gpu")
+    except RuntimeError as exc:
+        pytest.skip(f"JAX GPU backend unavailable: {exc}")
+
+    path = opacity_file("log10_uint16")
+    p = atmosphere[0]
+    layers = np.sqrt(p[1:] * p[:-1])
+    case.clouds(df=pd.DataFrame(dict(pressure=np.repeat(layers, 2), wavenumber=np.tile([5000., 20000.], 4),
+                                     opd=np.tile([.2, .4], 4), w0=.7, g0=.3)))
+    case.phase_angle(0)
+    results = []
+    for device in ("cpu", "gpu"):
+        with interface.opannection(path, device=device, tile_size=3) as opacity:
+            set_star(case, opacity, tmp_path, radius=1, radius_unit=u.R_sun)
+            results.append(case.spectrum(opacity, calculation="transmission+thermal+reflected"))
+            assert opacity._model.device.platform == device
+    for key in ("transit_depth", "thermal", "albedo"):
+        np.testing.assert_allclose(results[0][key], results[1][key], rtol=1.e-10)
