@@ -285,7 +285,7 @@ def test_pollack_optics_matches_core_lookup(optical_inputs):
 
 def test_pollack_reflected_spectrum_tiles_batch_and_differentiate(opacity_file, atmosphere):
     args = opacity_file(empty=True), ["H2"]
-    resident = Radtran(*args)
+    resident = Radtran(*args, opacity_mode="resident")
     streamed = Radtran(*args, opacity_mode="streamed")
     pressure, temperature, _ = atmosphere
     planet, surface = Planet(1., 1.), Surface(True, 0.25)

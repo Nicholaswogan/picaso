@@ -1,3 +1,5 @@
+import gc
+
 import h5py
 import numpy as np
 import pytest
@@ -105,7 +107,7 @@ def test_species_loops_match_full_grid_and_gradients(opacity_file, atmosphere):
     pressure, temperature, mixing = atmosphere
 
     def evaluate(unroll, width):
-        model = Radtran(filename, ["N2", "CO2"], cpu_opacity_unroll=unroll)
+        model = Radtran(filename, ["N2", "CO2"], opacity_mode="resident", cpu_opacity_unroll=unroll)
 
         def objective(t, x):
             depth = _spectrum(model, pressure, t, x, tile_size=width)
@@ -213,7 +215,7 @@ def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage, p
     args = (filename, ["N2", "CO2"], [28., 44.])
     # Five wavelengths, starting inside the file and ending in a partial tile.
     kwargs = dict(wavelength_range=(0.75, 1.75), precision=precision)
-    resident = Radtran(*args, **kwargs)
+    resident = Radtran(*args, opacity_mode="resident", **kwargs)
     streamed = Radtran(*args, **kwargs, opacity_mode="streamed")
     expected = _spectrum(resident, *atmosphere, tile_size=2)
     actual = _spectrum(streamed, *atmosphere, tile_size=2)
@@ -231,7 +233,82 @@ def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage, p
     np.testing.assert_allclose(actual, expected, rtol=rtol)
 
 
-@pytest.mark.parametrize("storage, dtype", [("log10_float32", np.float64), ("log10_uint16", np.uint16)])
+def test_cached_streaming_reuses_datasets_and_releases_on_exit(opacity_file, atmosphere, monkeypatch):
+    path = opacity_file(wavelength_chunk=3)
+    pressure, temperature, mixing = atmosphere
+    args = path, ["N2", "CO2"]
+
+    def evaluator(model):
+        def objective(t):
+            return _spectrum(model, pressure, t, mixing, tile_size=3).sum()
+
+        return jax.jit(jax.value_and_grad(objective))
+
+    expected = evaluator(Radtran(*args, opacity_mode="streamed"))(temperature)
+    model = Radtran(*args, opacity_mode="streamed_cached")
+    opens = 0
+    original = model._source.open
+
+    def record():
+        nonlocal opens
+        opens += 1
+        return original()
+
+    monkeypatch.setattr(model._source, "open", record)
+    evaluate = evaluator(model)
+    with pytest.raises(RuntimeError, match="stop"), model as active:
+        assert active is model
+        for _ in range(2):
+            actual = jax.block_until_ready(evaluate(temperature))
+            for a, b in zip(actual, expected):
+                np.testing.assert_array_equal(a, b)
+        assert opens == 0
+        raise RuntimeError("stop")
+    with h5py.File(path, "r+"):
+        pass
+    model.close()
+    jax.block_until_ready(evaluate(temperature))
+    assert opens > 0
+
+
+def test_cached_streaming_releases_handles_when_model_is_dropped(opacity_file, atmosphere):
+    path = opacity_file()
+    model = Radtran(path, ["N2", "CO2"], opacity_mode="streamed_cached")
+    jax.block_until_ready(_spectrum(model, *atmosphere))
+    # Keep the callback source alive, as a JAX compilation cache can do.
+    source = model._source
+    assert source._datasets
+    del model
+    gc.collect()
+    assert source._datasets is None
+    with h5py.File(path, "r+"):
+        pass
+
+
+def test_streamed_buffers_use_fixed_row_bounds(opacity_file, atmosphere, monkeypatch):
+    # Three layers need at most twelve molecular rows on this 5 x 3 grid.
+    path = opacity_file()
+    with h5py.File(path, "r+") as file:
+        table = file["molecular/CO2"][:]
+        del file["header/pressure"], file["molecular/CO2"]
+        file["header/pressure"] = np.geomspace(0.001, 1.5, 5)
+        file["molecular/CO2"] = np.concatenate((table, table[:2]))
+    model = Radtran(path, ["N2", "CO2"], opacity_mode="streamed")
+    shapes = []
+    read = model._source.read_packed
+
+    def record(file, start, tables, rows):
+        shapes.append(tables.molecular.shape)
+        return read(file, start, tables, rows)
+
+    monkeypatch.setattr(model._source, "read_packed", record)
+    pressure, temperature, mixing = atmosphere
+    depth = _spectrum(model, pressure[:4], temperature[:4], mixing[:, :4], tile_size=4)
+    assert np.isfinite(depth).all()
+    assert shapes == [(1, 12, 4)] * 2
+
+
+@pytest.mark.parametrize("storage, dtype", [("log10_float32", np.float32), ("log10_uint16", np.uint16)])
 def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeypatch, storage, dtype):
     reads = []
     read = opacities._read_packed_tables
@@ -243,7 +320,7 @@ def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeyp
 
     monkeypatch.setattr(opacities, "_read_packed_tables", record)
     args = (opacity_file(storage), ["N2", "CO2"], [28., 44.])
-    resident = Radtran(*args)
+    resident = Radtran(*args, opacity_mode="resident")
     streamed = Radtran(*args, opacity_mode="streamed")
     assert resident._tables.molecular.dtype == resident._tables.continuum.dtype == dtype
     pressure, temperature, mixing = atmosphere
@@ -265,7 +342,7 @@ def test_streamed_autodiff_matches_resident(opacity_file, atmosphere, storage, p
     filename = opacity_file(storage)
     args = filename, ["N2", "CO2"]
     options = dict(wavelength_range=(0.75, 1.75), precision=precision)
-    resident = Radtran(*args, **options)
+    resident = Radtran(*args, opacity_mode="resident", **options)
     streamed = Radtran(*args, **options, opacity_mode="streamed")
     pressure, temperature, mixing = atmosphere
     cloud_grid = np.array([0.75, 1.5])
@@ -306,7 +383,7 @@ def test_streamed_autodiff_matches_resident(opacity_file, atmosphere, storage, p
 def test_streamed_autodiff_reads_distinct_brackets_at_a_knot(opacity_file, atmosphere, monkeypatch):
     args = opacity_file("log10_uint16"), ["N2", "CO2"]
     streamed = Radtran(*args, opacity_mode="streamed")
-    resident = Radtran(*args)
+    resident = Radtran(*args, opacity_mode="resident")
     pressure, _, mixing = atmosphere
     reads = set()
     read = streamed._source.read_packed
@@ -369,7 +446,7 @@ def test_streamed_transforms_reuse_compilation_across_row_counts(opacity_file, a
 def test_recommended_cpu_tiles(opacity_file, atmosphere, chunk, streamed_width):
     args = (opacity_file("log10_uint16", wavelength_chunk=chunk), ["N2", "CO2"], [28., 44.])
     options = dict(wavelength_range=(0.75, 1.75))
-    resident = Radtran(*args, **options)
+    resident = Radtran(*args, opacity_mode="resident", **options)
     streamed = Radtran(*args, **options, opacity_mode="streamed")
 
     assert resident._resolve_tile_size("recommended") == 5
@@ -381,8 +458,13 @@ def test_recommended_cpu_tiles(opacity_file, atmosphere, chunk, streamed_width):
 def test_recommended_cpu_tile_width_on_a_large_grid(opacity_file, chunk, streamed_width):
     filename = opacity_file(wavelength_chunk=chunk, wavelength_count=5001)
     args = (filename, ["N2", "CO2"], [28., 44.])
-    assert Radtran(*args)._resolve_tile_size("recommended") == 4096
-    assert Radtran(*args, opacity_mode="streamed")._resolve_tile_size("recommended") == streamed_width
+    default = Radtran(*args)
+    assert default._source is not None and default._source._datasets is None
+    assert default._resolve_tile_size("recommended") == streamed_width
+    assert Radtran(*args, opacity_mode="resident")._resolve_tile_size("recommended") == 4096
+    for mode in ("streamed", "streamed_cached"):
+        with Radtran(*args, opacity_mode=mode) as model:
+            assert model._resolve_tile_size("recommended") == streamed_width
 
 
 @pytest.mark.parametrize("mode", ["resident", "streamed"])

@@ -109,7 +109,7 @@ def thermal_cloud(atmosphere):
 def test_patchy_thermal_batches_and_differentiates(opacity_file, atmosphere, thermal_cloud):
     filename = opacity_file("log10_uint16")
     options = dict(wavelength_range=(0.75, 2.0))
-    model = Radtran(filename, ["N2", "CO2"], **options)
+    model = Radtran(filename, ["N2", "CO2"], opacity_mode="resident", **options)
     streamed = Radtran(filename, ["N2", "CO2"], opacity_mode="streamed", **options)
     profile, planet = Atmosphere(*atmosphere), Planet(1., 1.)
     cloud = thermal_cloud._replace(hole_fraction=0.35, hole_opacity_scale=0.25)

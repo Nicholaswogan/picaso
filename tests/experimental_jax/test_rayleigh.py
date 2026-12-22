@@ -45,7 +45,7 @@ def test_rayleigh_species_match_core(dtype, rtol):
 
 def test_rayleigh_only_streaming_matches_resident(opacity_file, atmosphere):
     args = opacity_file(empty=True), ["N2", "CO2"], [28., 44.]
-    resident = Radtran(*args)
+    resident = Radtran(*args, opacity_mode="resident")
     streamed = Radtran(*args, opacity_mode="streamed")
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1., 1.), Star(1.)
