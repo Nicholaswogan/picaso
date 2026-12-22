@@ -9,6 +9,12 @@ automatic differentiation, CPU resident and streamed execution, and GPU
 resident execution. Keep JAX optional and standalone spectra independent
 of the main PICASO reference-data directory.
 
+Preserve core PICASO's physical assumptions and discretizations where practical.
+Allow demonstrated bug fixes and justified numerical reformulations for JAX.
+Discuss new physical models or changes to quadrature separately. Record each
+intentional difference, its rationale and its validation in [PHYSICS.md](PHYSICS.md)
+and review that list when preparing the PR.
+
 Defer correlated-k, full Raman redistribution and a custom bounded streaming
 cache. Evaluate simple reuse of HDF5's built-in chunk cache during performance
 testing. Longer-term goals include 3D atmospheres, climate calculations and
@@ -34,9 +40,9 @@ establishing the single-core baseline, using the same numerical kernels.
 3. Use core `OpacityFile` for HDF5 v2 validation and process metadata.
    Resident and streamed reads keep increasing wavelength order and
    decode uint16 tables using `log10_min` and `log10_max`. Use CGS
-   coefficients directly. Cross sections (cm²) multiply one number
-   density and binary coefficients (cm⁵) multiply two, including the
-   electron density for `H-ff` and `H2-`.
+   coefficients directly. Multiply cross sections (cm²) by the absorber
+   column. For binary coefficients (cm⁵), also include the pressure-averaged
+   partner density for CIA or the layer electron density for `H-ff` and `H2-`.
 4. Interpolate log opacity in inverse temperature for both molecules
    and continua, with log pressure for molecules. Compare off-grid
    spectra with core PICASO after reversing its spectral order. Use

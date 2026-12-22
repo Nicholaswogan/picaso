@@ -147,15 +147,20 @@ def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, widt
         if mask is not None:
             active = mask.continuum[primary_species] & ((secondary < 0) | mask.continuum[secondary])
             log_sigma = jnp.where(active, log_sigma, -jnp.inf)
+        # All processes use the primary column. H-ff and H2- use the
+        # layer electron density, ordinary CIA the pressure-averaged density.
+        free_free = axes.continuum_free_free[i]
+        partner = jnp.where(secondary >= 0, atmosphere.layer_mixing[secondary], 1.0)
         if factors is not None:
-            log_path = factors.log_density_path + jnp.where(secondary >= 0, factors.log_density, 0.0)
-            primary = factors.mixing[primary_species]
-            partner = jnp.where(secondary >= 0, factors.mixing[secondary], 1.0)
+            log_density = jnp.where(free_free, factors.log_density, factors.log_cia_density)
+            log_path = factors.log_column + jnp.where(secondary >= 0, log_density, 0.0)
+            primary = atmosphere.layer_mixing[primary_species]
             # Apply each abundance to the scaled opacity to avoid underflow.
             return tau + jnp.exp(log_sigma + log_path[:, None]) * primary[:, None] * partner[:, None]
-        primary = atmosphere.species_density[primary_species]
-        partner = jnp.where(secondary >= 0, atmosphere.species_density[secondary], 1.0)
-        return tau + jnp.exp(log_sigma) * (primary * partner * atmosphere.layer_dz)[:, None]
+        primary = atmosphere.species_column[primary_species]
+        density = jnp.where(free_free, atmosphere.density, atmosphere.cia_density)
+        path = primary * jnp.where(secondary >= 0, partner * density, 1.0)
+        return tau + jnp.exp(log_sigma) * path[:, None]
 
     # Groups give XLA a chance to fuse several additions into one write of tau.
     molecular_count = tables.molecular.shape[0]
@@ -163,7 +168,7 @@ def accumulate_gas_tau(tau, tables, axes, atmosphere, interpolation, start, widt
     if molecular_count:
         # Gather once so reverse mode avoids a chain of dynamic species
         # updates that can fault on CUDA when the loop is fully unrolled.
-        amounts = factors.mixing if factors is not None else atmosphere.species_column
+        amounts = atmosphere.layer_mixing if factors is not None else atmosphere.species_column
         molecular_amounts = amounts[axes.molecular_species]
         tau = _accumulate_species(molecular_count, add_molecular, tau, opacity_unroll)
     if continuum_count:

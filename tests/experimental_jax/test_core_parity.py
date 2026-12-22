@@ -34,7 +34,8 @@ def test_transit_kernel_matches_core_at_matched_geometry_and_opacity():
         pressure, temperature, column, vertical_tau,
     )
     atmosphere = PreparedAtmosphere(z, -np.diff(z), pressure, temperature,
-                                    density, mu, column, density[None], (column / (mu * amu))[None])
+                                    density, mu, column, np.ones((1, 3)), density, density,
+                                    (column / (mu * amu))[None])
     actual = jax.jit(lambda tau: solve_tile(tau, prepare_geometry(atmosphere, star)))(vertical_tau)
     np.testing.assert_allclose(actual, expected, rtol=1e-13)
 
@@ -110,6 +111,26 @@ def test_cloud_thermal_spectrum_matches_core(opacity_file, atmosphere, patchy):
     np.testing.assert_allclose(actual.flux, expected, rtol=2e-11)
 
 
+def test_thermal_mixed_scattering_uses_first_moment(opacity_file, atmosphere):
+    model = Radtran(opacity_file(empty=True), ["N2", "CO2"], [28., 44.])
+    pressure, temperature, mixing = atmosphere
+    wave = np.asarray(model.wavelength)
+    column = prepare_atmosphere(pressure, temperature, mixing, np.array([28., 44.]),
+                                6.3781e8, 5.972167867791379e27, 1.)
+    ray = np.asarray(column.species_column).T @ np.asarray(model._tables.rayleigh)
+    depth = ray * np.linspace(0.1, 3., wave.size)
+    clouds = Clouds(wave, np.sqrt(pressure[:-1] * pressure[1:]), depth,
+                    np.full_like(ray, 0.8), np.full_like(ray, 0.65))
+    # Supply core Toon with the mixture's first moment. Rayleigh contributes
+    # to the scattering depth but has zero first moment.
+    scattering = 0.99999 * ray + 0.8 * depth
+    tau = ray + depth
+    expected = _core_thermal_flux(wave, pressure, temperature, tau, scattering / tau,
+                                  0.65 * 0.8 * depth / scattering, np.zeros_like(wave), False)
+    actual = model.thermal_spectrum(Atmosphere(*atmosphere), Planet(1., 1.), clouds=clouds)
+    np.testing.assert_allclose(actual.flux, expected, rtol=2e-10)
+
+
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 def test_transit_matches_core_with_interpolated_opacities(opacity_file, atmosphere, storage, mode):
@@ -131,9 +152,13 @@ def test_transit_matches_core_with_interpolated_opacities(opacity_file, atmosphe
         np.testing.assert_array_equal(result.wavelength, core.wave[::-1])
         lines = core.lookup("molecular", ["CO2"], t, p)
         continuum = core.lookup("continuum", ["N2N2", "N2-xs"], t)
-    n2 = np.asarray(column.species_density[0])[:, None]
+    # Independently integrate P/(kT) with Simpson's rule, linear in 1/T.
+    n = pressure * 1e6 / (1.380649e-16 * temperature)
+    mid = (pressure[:-1] + pressure[1:]) * 1e6 * (1 / temperature[:-1] + 1 / temperature[1:]) / (4 * 1.380649e-16)
+    x = 0.5 * (mixing[0, :-1] + mixing[0, 1:])
+    n2 = (x * (n[:-1] + 4 * mid + n[1:]) / 6)[:, None]
     tau = lines["CO2"] * np.asarray(column.species_column[1])[:, None]
-    tau += (continuum["N2-xs"] + n2 * continuum["N2N2"]) * n2 * np.asarray(column.layer_dz)[:, None]
+    tau += (continuum["N2-xs"] + n2 * continuum["N2N2"]) * np.asarray(column.species_column[0])[:, None]
     # Both drivers use the outer level's P/T for the chord density.
     expected = fluxes.get_transit_1d(
         np.asarray(column.radius), _core_annulus_widths(column.radius), pressure.size, tau.shape[1],

@@ -11,8 +11,13 @@ from picaso.experimental_jax import Atmosphere, Clouds, Planet, Radtran, Star
 def matched_atmosphere(atmosphere):
     # Numba interpolates in kelvin. Isolate transfer and geometry at a
     # shared temperature knot for molecular and continuum absorption.
-    pressure, temperature, mixing = atmosphere
-    return pressure, np.full_like(temperature, 180.), mixing
+    # Refine the coarse layers so Numba's midpoint density times thickness
+    # converges toward the hydrostatic continuum columns used by core and JAX.
+    pressure, _, mixing = atmosphere
+    levels = np.arange(pressure.size)
+    fine = np.linspace(0, levels[-1], 4 * levels[-1] + 1)
+    return (np.exp(np.interp(fine, levels, np.log(pressure))), np.full_like(fine, 180.),
+            np.array([np.interp(fine, levels, row) for row in mixing]))
 
 
 @pytest.mark.parametrize("mode", ["resident", "streamed"])

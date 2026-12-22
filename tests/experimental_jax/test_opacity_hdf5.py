@@ -25,7 +25,8 @@ def test_reject_unversioned_opacity(opacity_file):
 
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
-def test_hydrogen_continuum_in_cgs(tmp_path, storage):
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_hydrogen_continuum_in_cgs(tmp_path, storage, precision):
     def blob(values):
         stream = BytesIO()
         np.save(stream, values)
@@ -50,23 +51,26 @@ def test_hydrogen_continuum_in_cgs(tmp_path, storage):
 
     path = tmp_path / "hydrogen.h5"
     convert_sqlite_to_hdf5(source, path, storage_format=storage, verbose=False)
-    model = Radtran(path, ["H2", "H", "e-", "H-"])
+    model = Radtran(path, ["H2", "H", "e-", "H-"], precision=precision)
     np.testing.assert_array_equal(model.wavelength, [1., 2., 4., 5.])
     assert float(model._species_mu[2]) == pytest.approx(5.4858e-4)
-    mixing = jnp.repeat(jnp.array([[0.89], [0.1], [0.009], [0.001]]), 2, axis=1)
+    dtype = model.wavelength.dtype
+    mixing = jnp.repeat(jnp.array([[0.89], [0.1], [0.009], [0.001]], dtype), 2, axis=1)
     column, interpolation = prepare_column_optics(
-        model._axes, model._species_mu, jnp.array([0.1, 1.]), jnp.full(2, 1000.),
+        model._axes, model._species_mu, jnp.array([0.1, 1.], dtype), jnp.full(2, 1000., dtype),
         mixing, 7e9, 1.9e30, 1.,
     )
-    tau = accumulate_gas_tau(jnp.zeros((1, 4)), model._tables, model._axes, column,
+    tau = accumulate_gas_tau(jnp.zeros((1, 4), dtype), model._tables, model._axes, column,
                              interpolation, 0, 4, model._encoding)
-    h2, h, electrons, h_minus = np.asarray(column.species_density[:, 0])
+    h2, h, _, h_minus = np.asarray(column.species_column[:, 0], dtype=np.float64)
     # SQLite H2- uses electron pressure in dyn/cm². Ordinary CIA uses amagats.
-    electron_pressure = electrons * 1.380649e-16 * 1000.
+    electron_pressure = 0.009 * np.sqrt(0.1) * 1e6
+    electrons = electron_pressure / (1.380649e-16 * 1000.)
+    mean_h2 = 0.89 * 0.55e6 / (1.380649e-16 * 1000.)
     amagat = 1013250. / (1.380649e-16 * 273.15)
-    expected = np.array([1e-3 * (h2 / amagat)**2, 1e-26 * h2 * electron_pressure,
+    expected = np.array([1e-3 * h2 * mean_h2 / amagat**2, 1e-26 * h2 * electron_pressure,
                          1e-39 * h * electrons, 1e-17 * h_minus])
-    np.testing.assert_allclose(tau[0] / column.layer_dz[0], expected, rtol=5e-6)
+    np.testing.assert_allclose(tau[0], expected, rtol=2e-5 if precision == "float32" else 5e-6)
 
 
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])

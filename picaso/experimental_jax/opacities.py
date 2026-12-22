@@ -18,6 +18,7 @@ class OpacityAxes(NamedTuple):
     molecular_species: np.ndarray
     continuum_primary: np.ndarray
     continuum_secondary: np.ndarray
+    continuum_free_free: np.ndarray
 
 
 class OpacityTables(NamedTuple):
@@ -119,12 +120,13 @@ class ResampledOpacitySource:
                     molecular_species.append(i)
 
             self._continuum = []
-            primary_species, secondary_species = [], []
+            primary_species, secondary_species, free_free = [], [], []
             species_index = {name: i for i, name in enumerate(species)}
             for name, primary, secondary in opacity.continuum.values():
                 if primary not in species_index or (secondary is not None and secondary not in species_index):
                     continue
                 self._continuum.append(f"continuum/{name}")
+                free_free.append(name in ('H-ff', 'H2-'))
                 primary_species.append(species_index[primary])
                 secondary_species.append(species_index.get(secondary, -1))
 
@@ -161,6 +163,7 @@ class ResampledOpacitySource:
             np.asarray(molecular_species, dtype=np.int32),
             np.asarray(primary_species, dtype=np.int32),
             np.asarray(secondary_species, dtype=np.int32),
+            np.asarray(free_free, dtype=bool),
         )
 
     def open(self):

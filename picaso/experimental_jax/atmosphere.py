@@ -13,10 +13,9 @@ _R_EARTH_CGS = 6.3781e8
 
 
 class _OpacityFactors(NamedTuple):
-    mixing: jax.Array
     log_column: jax.Array
     log_density: jax.Array
-    log_density_path: jax.Array
+    log_cia_density: jax.Array
 
 
 class PreparedAtmosphere(NamedTuple):
@@ -27,7 +26,9 @@ class PreparedAtmosphere(NamedTuple):
     chord_density: jax.Array
     layer_mubar: jax.Array
     column_mass: jax.Array
-    species_density: jax.Array
+    layer_mixing: jax.Array
+    density: jax.Array
+    cia_density: jax.Array
     species_column: jax.Array
     opacity_factors: Optional[_OpacityFactors] = None
 
@@ -67,19 +68,22 @@ def prepare_atmosphere(pressure_bar, temperature, mixing, species_mu, radius, ma
                       if scaled else jnp.sqrt(pressure[:-1] * pressure[1:]))
     layer_temperature = 0.5 * (temperature[:-1] + temperature[1:])
     density = layer_pressure / (_KB * layer_temperature)
+    # Core's COEF1 in CGS. With 1/T linear in pressure, the pressure
+    # average of P/(kT) is exact in this form, even for very thin layers.
+    top, bottom = pressure[:-1], pressure[1:]
+    cia_density = ((2 * top + bottom) / temperature[:-1]
+                   + (top + 2 * bottom) / temperature[1:]) / (6 * _KB)
     # Both PICASO transit drivers use the outer level's P/T along each chord.
     chord_density = pressure[:-1] / (_KB * temperature[:-1])
     column_mass = (jnp.diff(pressure_bar) * 1e6 if scaled else jnp.diff(pressure)) / layer_gravity
     layer_dz = thickness * radius_unit
     if scaled:
         log_column = jnp.log(column_mass) - jnp.log(layer_mu) - log(_AMU)
-        log_density = jnp.log(density)
-        factors = _OpacityFactors(layer_mixing, log_column, log_density,
-                                  log_density + jnp.log(layer_dz))
+        factors = _OpacityFactors(log_column, jnp.log(density), jnp.log(cia_density))
         species_column = layer_mixing * ((column_mass / layer_mu) * (1.0 / _AMU))
     else:
         factors = None
         species_column = layer_mixing * column_mass / (layer_mu * _AMU)
     return PreparedAtmosphere(radii * radius_unit, layer_dz, layer_pressure,
                               layer_temperature, chord_density, layer_mu, column_mass,
-                              layer_mixing * density, species_column, factors)
+                              layer_mixing, density, cia_density, species_column, factors)
