@@ -209,18 +209,18 @@ def test_exclude_rayleigh_and_all_opacity_with_jit(opacity_file, atmosphere):
 
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
-@pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage, precision):
     filename = opacity_file(storage)
     args = (filename, ["N2", "CO2"], [28., 44.])
     # Five wavelengths, starting inside the file and ending in a partial tile.
-    kwargs = dict(wavelength_range=(0.75, 1.75), precision=precision)
+    kwargs = dict(wavelength_range=(0.75, 1.75))
     resident = Radtran(*args, opacity_mode="resident", **kwargs)
     streamed = Radtran(*args, **kwargs, opacity_mode="streamed")
     expected = _spectrum(resident, *atmosphere, tile_size=2)
     actual = _spectrum(streamed, *atmosphere, tile_size=2)
 
     np.testing.assert_array_equal(streamed.wavelength, resident.wavelength)
+    assert streamed.dtype == resident.dtype == np.dtype(precision)
     assert streamed.wavelength.dtype == actual.dtype == expected.dtype == np.dtype(precision)
     assert actual.shape == (5,)
     rtol = 2e-7 if precision == "float32" else 2e-13
@@ -335,13 +335,13 @@ def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeyp
     ]
 
 
-@pytest.mark.parametrize("storage, precision", [("log10_uint16", "float32"), ("log10_float32", "float64")])
+@pytest.mark.parametrize("storage, precision", [("log10_uint16", "float32"), ("log10_float32", "float64")], indirect=["precision"])
 def test_streamed_autodiff_matches_resident(opacity_file, atmosphere, storage, precision):
     from picaso.experimental_jax import Clouds
 
     filename = opacity_file(storage)
     args = filename, ["N2", "CO2"]
-    options = dict(wavelength_range=(0.75, 1.75), precision=precision)
+    options = dict(wavelength_range=(0.75, 1.75))
     resident = Radtran(*args, opacity_mode="resident", **options)
     streamed = Radtran(*args, **options, opacity_mode="streamed")
     pressure, temperature, mixing = atmosphere
@@ -524,3 +524,49 @@ def test_opaque_shells_block_their_projected_disks(dtype):
         geometry = prepare_geometry(column, jnp.asarray(star, dtype=dtype))
         depth = solve_tile(tau, geometry)
         np.testing.assert_allclose(depth, (radii / star)**2, rtol=1e-6 if dtype == jnp.float32 else 2e-14)
+
+
+def test_species_requires_sequence_of_names(opacity_file):
+    path = opacity_file()
+    with pytest.raises(TypeError, match="sequence of species"):
+        Radtran(path, "CO")
+    for invalid in ([""], ["  "], [1]):
+        with pytest.raises(ValueError, match="species names"):
+            Radtran(path, invalid)
+
+
+@pytest.mark.parametrize("mode", ["streamed", "streamed_cached", "resident"])
+def test_selected_opacity_tables(opacity_file, mode):
+    path = opacity_file()
+    with Radtran(path, ["He", "CO2", "N2"], opacity_mode=mode) as model:
+        assert model.molecular_species == ("CO2",)
+        assert model.continuum_processes == ("N2-N2", "N2-xs")
+    with Radtran(path, ["He"], opacity_mode=mode) as model:
+        assert model.molecular_species == ()
+        assert model.continuum_processes == ()
+
+
+def test_host_input_validation(opacity_file, atmosphere):
+    model = Radtran(opacity_file(), ["N2", "CO2"])
+    p, t, x = atmosphere
+    column = Atmosphere(*atmosphere)
+    planet, star = Planet(1., 1.), Star(1.)
+    empty = x.copy()
+    empty[:, 0] = 0.
+    for bad, message in (
+        (column._replace(pressures=p[::-1]), "strictly increasing"),
+        (column._replace(pressures=[0., *p[1:]]), "pressures"),
+        (column._replace(temperatures=t * np.nan), "temperatures"),
+        (column._replace(temperatures=-t), "temperatures"),
+        (column._replace(mixing_ratios=-x), "mixing ratios"),
+        (column._replace(mixing_ratios=empty), "mixing ratios"),
+        (column._replace(reference_pressure=0.), "reference pressure"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            model.transmission_spectrum(bad, planet, star=star)
+    with pytest.raises(ValueError, match="planet mass"):
+        model.thermal_spectrum(column, Planet(1., 0.))
+    with pytest.raises(ValueError, match="planet radius"):
+        model.reflected_spectrum(column, Planet(np.inf, 1.))
+    with pytest.raises(ValueError, match="stellar radius"):
+        model.transmission_spectrum(column, planet, star=Star(-1.))

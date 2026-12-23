@@ -15,7 +15,6 @@ def _planck(wavelength, temperature):
     return 2.0 * h * c**2 / wavelength_cm**5 / np.expm1(h * c / (k * wavelength_cm * temperature))
 
 
-@pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_absorbing_layer_top_flux_and_temperature_gradient(precision):
     # A black surface at the lower level emits B_bottom. With a linear
     # Planck source in optical depth, the exact emergent intensity is
@@ -51,7 +50,6 @@ def test_absorbing_layer_top_flux_and_temperature_gradient(precision):
     np.testing.assert_allclose(derivative, numerical, rtol=max(rtol, 1e-8))
 
 
-@pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_thin_scattering_layer_converges_to_transparent_limit(precision):
     # A finite temperature jump across a tenuous layer makes dB/dtau huge.
     # It must not perturb the underlying flux or its optical depth derivative.
@@ -75,10 +73,9 @@ def test_thin_scattering_layer_converges_to_transparent_limit(precision):
 
 
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
-@pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_transparent_thermal_surface_and_stellar_ratio(opacity_file, atmosphere, mode, precision):
     rt = Radtran(opacity_file(empty=True), ["N2", "CO2"],
-                 opacity_mode=mode, precision=precision)
+                 opacity_mode=mode)
     profile = Atmosphere(*atmosphere)
     wave = np.asarray(rt.wavelength, dtype=np.float64)
     surface = Surface(True, [0.2, 0.6], [0.65, 1.6])
@@ -160,7 +157,6 @@ def test_patchy_thermal_batches_and_differentiates(opacity_file, atmosphere, the
     np.testing.assert_allclose(grad_t @ direction + grad_s, numerical, rtol=1e-6)
 
 
-@pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_isothermal_absorption_preserves_blackbody_flux(precision):
     # With a black lower boundary at the same temperature, emission exactly
     # replaces absorbed radiation at every wavelength, even for thick layers.

@@ -127,9 +127,8 @@ def test_isotropic_diffuse_phase_function(optical_inputs):
 
 
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
-@pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_reflected_transparent_lambert_surface_and_ratio(opacity_file, atmosphere, mode, precision):
-    rt = Radtran(opacity_file(empty=True), ["N2", "CO2"], opacity_mode=mode, precision=precision)
+    rt = Radtran(opacity_file(empty=True), ["N2", "CO2"], opacity_mode=mode)
     planet = Planet(1.1, 1.2)
     surface = Surface(True, [0.1, 0.6], [0.6, 1.7])
     exclude = dict.fromkeys(rt.species, "rayleigh")

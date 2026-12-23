@@ -14,6 +14,24 @@ def float64():
         jax.config.update("jax_enable_x64", previous)
 
 
+@pytest.fixture(params=["float32", "float64"])
+def precision(request, float64):
+    """Run the whole test in the requested JAX mode, restored by float64."""
+    import jax
+    jax.config.update("jax_enable_x64", request.param == "float64")
+    return request.param
+
+
+@pytest.fixture
+def x64():
+    """Scope precision changes in tests comparing two calculations."""
+    import jax
+    if hasattr(jax, "enable_x64"):
+        return jax.enable_x64
+    from jax.experimental import enable_x64
+    return enable_x64
+
+
 @pytest.fixture
 def atmosphere():
     pressure = np.array([0.002, 0.011, 0.05, 0.2, 1.0])

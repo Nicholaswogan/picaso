@@ -1,7 +1,6 @@
 """Run single-atmosphere PICASO spectra with the experimental JAX solvers.
 
-Install PICASO and JAX and configure PICASO reference data. Set
-``JAX_ENABLE_X64=1`` before starting Python for the default float64 mode.
+Install PICASO and JAX and configure PICASO reference data.
 For example, with a pandas profile containing pressure in bar, temperature
 in kelvin and gas volume mixing ratios, and a local stellar spectrum::
 
@@ -47,19 +46,49 @@ from . import (Atmosphere, Clouds, Phase, Planet, Radtran, ReflectedSettings, St
 
 
 def opannection(filename_db, *, wave_range=None, method="resampled", resample=1,
-                query_method="linear", device="cpu", precision="float64", opacity_mode=None,
+                query_method="linear", device="cpu", opacity_mode=None,
                 tile_size="recommended"):
     """Connect a PICASO inputs.spectrum call to resampled JAX radiative transfer.
 
-    Supply a v2 HDF5 file and optionally a PICASO wave_range in microns
-    (exclusive endpoints). Both opacity tables use linear interpolation
-    of log opacity. CPU execution defaults to streamed opacities. Choose
-    opacity_mode="streamed_cached" to reuse HDF5 caches or "resident" to
-    preload the selected tables. GPU execution requires resident opacities
-    and selects them automatically with device="gpu". Set precision="float32"
-    for single precision. The model is created on the first call and reused
-    while the set of atmospheric species is unchanged. Use close() or a
-    context manager to release it.
+    Parameters
+    ----------
+    filename_db : str or path_like
+        Path to a resampled PICASO HDF5 v2 opacity file.
+    wave_range : pair of float or None, optional
+        Wavelength limits in microns. PICASO excludes both endpoints.
+        The default selects the full grid.
+    method : {"resampled"}, optional
+        Only resampled opacities are supported.
+    resample : {1}, optional
+        Use every sample in the selected range.
+    query_method : {"linear"}, optional
+        Interpolate log opacity in inverse temperature and, for molecular
+        tables, log pressure.
+    device : {"cpu", "gpu"}, optional
+        Run on the CPU by default.
+    opacity_mode : {None, "streamed", "streamed_cached", "resident"}, optional
+        CPU streams by default. Use "streamed_cached" to reuse HDF5
+        chunk caches or "resident" to preload the selected tables.
+        GPU execution selects and requires "resident".
+    tile_size : int or "recommended", optional
+        Wavelengths per tile. The default uses Radtran's recommended size.
+
+    Returns
+    -------
+    connection : object
+        Pass to ``case.star()`` and ``case.spectrum()``. The model is created
+        on the first spectrum call and reused while the set of species
+        is unchanged. Use ``close()`` or a context manager to release it.
+
+    Notes
+    -----
+    The first spectrum call builds a Radtran model using JAX's precision
+    setting (float32 by default). For float64, set ``JAX_ENABLE_X64=1`` before
+    starting Python. Keep the setting unchanged while using the connection.
+
+    When changing the opacity grid, rerun ``case.star()`` and set any
+    wavelength-dependent surface reflectance on the new grid. PICASO
+    stores the reflectance values without their original coordinates.
     """
     if method != "resampled" or resample != 1:
         raise ValueError("JAX requires method='resampled' and resample=1")
@@ -68,8 +97,7 @@ def opannection(filename_db, *, wave_range=None, method="resampled", resample=1,
     if not h5py.is_hdf5(filename_db):
         raise ValueError("filename_db must be a resampled HDF5 v2 file")
     with OpacityFile(filename_db, wave_range) as tables:
-        return _Connection(tables, tile_size, device=device, precision=precision,
-                           opacity_mode=opacity_mode)
+        return _Connection(tables, tile_size, device=device, opacity_mode=opacity_mode)
 
 
 class _Connection:
