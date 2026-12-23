@@ -65,6 +65,23 @@ def test_transmission(case, atmosphere, opacity_file, tmp_path):
     assert opacity._model is None
 
 
+@pytest.mark.parametrize("albedo", [None, 0.35])
+def test_surface_on_changed_grid(case, opacity_file, albedo):
+    path = opacity_file()
+    full = interface.opannection(path)
+    narrow = interface.opannection(path, wave_range=(0.75, 1.75))
+    case.setup_nostar()
+    if albedo is not None:
+        case.surface_reflect(albedo, full.wno)
+    original = case.spectrum(full)["thermal"]
+    subset = case.spectrum(narrow)["thermal"]
+    np.testing.assert_allclose(subset, original[np.isin(full.wno, narrow.wno)], rtol=1.e-12)
+
+    case.surface_reflect(np.linspace(0., .5, full.nwno), full.wno)
+    with pytest.raises(ValueError, match="surface_reflect"):
+        case.spectrum(narrow)
+
+
 def test_patchy_transmission(case, atmosphere, opacity_file):
     path = opacity_file()
     opacity = interface.opannection(path, tile_size=3)

@@ -190,10 +190,11 @@ def _surface(inputs, wavelength):
     reflectance = np.asarray(inputs.get("surface_reflect", 0.))
     if reflectance.ndim == 0:
         return Surface(hard, reflectance)
+    # PICASO expands even a constant reflectance on the previous opacity grid.
+    if reflectance.ndim == 1 and reflectance.size and np.all(reflectance == reflectance[0]):
+        return Surface(hard, reflectance[0])
     if reflectance.shape != wavelength.shape:
         raise ValueError("Set surface_reflect on the selected opacity grid")
-    if np.all(reflectance == reflectance[0]):
-        return Surface(hard, reflectance[0])
     return Surface(hard, reflectance[::-1], wavelength)
 
 
@@ -284,7 +285,7 @@ def _species(profile):
 def _atmosphere(profile, species, reference):
     p = profile["pressure"].to_numpy(dtype=float)
     t = profile["temperature"].to_numpy(dtype=float)
-    mixing = profile[list(species)].to_numpy(dtype=float).T
+    mixing = np.stack([profile[name].to_numpy(dtype=float) for name in species])
     if p.size < 2 or not np.isfinite(p).all() or np.any(p <= 0) or np.any(np.diff(p) <= 0):
         raise ValueError("JAX requires at least two positive, increasing pressure levels")
     if not np.isfinite(t).all() or np.any(t <= 0):
