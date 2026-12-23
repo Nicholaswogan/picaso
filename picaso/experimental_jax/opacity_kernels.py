@@ -46,8 +46,17 @@ def _bracket(grid, values, *, inverse=False):
     return left, right, weight
 
 
+class _WavenumberGrid(NamedTuple):
+    """Mark a PICASO cloud grid in cm^-1 for interpolation inside each tile."""
+
+    values: jax.Array
+
+
 @partial(jax.jit, static_argnames=("width",))
 def spectral_brackets(grid, wavelength, width):
+    if isinstance(grid, _WavenumberGrid):
+        grid = grid.values
+        wavelength = 1.e4 / wavelength
     if grid.size == 1:
         return None
     # The last RT tile can extend beyond the selected wavelength grid.

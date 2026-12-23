@@ -14,7 +14,7 @@ from .atmosphere import _R_EARTH_CGS
 from .geometry import Phase
 from .molecular_weights import get_weights
 from .opacities import ResampledOpacitySource, opacity_mask
-from .opacity_kernels import OpacityTile
+from .opacity_kernels import OpacityTile, _WavenumberGrid
 from .rayleigh import cross_sections
 from .reflected import ReflectedSettings, resident_reflected, streamed_reflected
 from .thermal import resident_thermal, streamed_thermal
@@ -697,15 +697,17 @@ class Radtran:
             raise TypeError("clouds must be a Clouds object")
         if scattering and (clouds.w0 is None or clouds.g0 is None):
             raise ValueError("scattering clouds require w0 and g0")
-        wavelength, opd = (
+        by_wavenumber = isinstance(clouds.wavelength, _WavenumberGrid)
+        axis = clouds.wavelength.values if by_wavenumber else clouds.wavelength
+        grid, opd = (
             jax.device_put(jnp.asarray(value, dtype=self._dtype), self._device)
-            for value in (clouds.wavelength, clouds.opd)
+            for value in (axis, clouds.opd)
         )
-        if wavelength.ndim != 1 or wavelength.size == 0:
+        if grid.ndim != 1 or grid.size == 0:
             raise ValueError("cloud wavelength must be a nonempty one-dimensional grid")
         if np.shape(clouds.pressure) != (pressure.size - 1,):
             raise ValueError("cloud pressure must have one entry per atmospheric layer")
-        shape = (pressure.size - 1, wavelength.size)
+        shape = (pressure.size - 1, grid.size)
         for name, value in (("opd", opd), ("w0", clouds.w0), ("g0", clouds.g0)):
             if value is not None and np.shape(value) != shape:
                 raise ValueError(f"cloud {name} must have shape (layers, cloud wavelengths)")
@@ -721,9 +723,9 @@ class Radtran:
         elif scale is not None:
             raise ValueError("cloud hole_opacity_scale requires hole_fraction")
 
-        if not any(isinstance(value, jax.core.Tracer) for value in (pressure, wavelength, opd)):
-            grid = np.asarray(clouds.wavelength, dtype=self._dtype)
-            if not (np.isfinite(grid).all() and (grid > 0).all() and (np.diff(grid) > 0).all()):
+        if not any(isinstance(value, jax.core.Tracer) for value in (pressure, grid, opd)):
+            host_grid = np.asarray(axis, dtype=self._dtype)
+            if not (np.isfinite(host_grid).all() and (host_grid > 0).all() and (np.diff(host_grid) > 0).all()):
                 raise ValueError("cloud wavelengths must be finite, positive, and strictly increasing")
             root_pressure = np.sqrt(np.asarray(pressure))
             if not isinstance(clouds.pressure, jax.core.Tracer) and not np.allclose(
@@ -740,11 +742,13 @@ class Radtran:
                 xp = jnp if isinstance(array, jax.Array) else np
                 if not xp.all(xp.isfinite(array) & (array >= low) & (array <= high)):
                     raise ValueError(f"cloud {name} must be finite and within [{low}, {high}]")
+        if by_wavenumber:
+            grid = _WavenumberGrid(grid)
         if scattering:
             w0, g0 = (jax.device_put(jnp.asarray(value, dtype=self._dtype), self._device)
                       for value in (clouds.w0, clouds.g0))
-            return wavelength, (opd, w0, g0), patch
-        return wavelength, opd, patch
+            return grid, (opd, w0, g0), patch
+        return grid, opd, patch
 
     def _spectral_input(self, wavelength, value, name, lower, upper):
         values = jax.device_put(jnp.asarray(value, dtype=self._dtype), self._device)
