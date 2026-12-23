@@ -163,6 +163,11 @@ class ResampledOpacitySource:
             np.asarray(free_free, dtype=bool),
         )
 
+    @property
+    def continuum_processes(self):
+        """Selected continuum dataset names in table order."""
+        return tuple(path.removeprefix("continuum/") for path in self._continuum)
+
     def open(self):
         return h5py.File(self.filename, "r")
 

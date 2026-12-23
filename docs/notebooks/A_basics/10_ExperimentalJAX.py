@@ -102,6 +102,14 @@ with interface.opannection(filename_db=opacity_file) as opacity:
 
 # %%
 model = Radtran(opacity_file, species)
+print("Molecular lines", model.molecular_species)
+print("Continuum", model.continuum_processes)
+
+# %% [markdown]
+# The file supplies line opacity for H₂O and CO₂. H₂ and He also matter
+# through collision-induced absorption and the mean molecular mass.
+
+# %%
 planet = Planet(radius=1.27 * u.R_jup.to(u.R_earth), mass=0.28 * u.M_jup.to(u.M_earth))
 star = Star(radius=0.939)
 
