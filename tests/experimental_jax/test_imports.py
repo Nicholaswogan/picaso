@@ -10,8 +10,9 @@ import pytest
 
 def test_native_without_interface_dependencies(opacity_file, tmp_path):
     pytest.importorskip("jax")
-    env = dict(os.environ, JAX_PLATFORMS="cpu", JAX_ENABLE_X64="1", XDG_CONFIG_HOME=str(tmp_path),
+    env = dict(os.environ, JAX_PLATFORMS="cpu", XDG_CONFIG_HOME=str(tmp_path),
                XDG_DATA_HOME=str(tmp_path))
+    env.pop("JAX_ENABLE_X64", None)
     env.pop("picaso_refdata", None)
     env.pop("PYSYN_CDBS", None)
     script = """
@@ -26,6 +27,7 @@ with rt.Radtran(sys.argv[1], ["CO2"]) as model:
     result = model.transmission_spectrum(
         rt.Atmosphere([0.01, 0.1, 1.], [240., 260., 300.], [[1., 1., 1.]]),
         rt.Planet(1., 1.), star=rt.Star(1.))
+    assert model.dtype == result.transit_depth.dtype == np.dtype("float32")
     assert np.isfinite(result.transit_depth).all()
 """
     subprocess.run([sys.executable, "-c", script, str(opacity_file())], env=env, check=True)

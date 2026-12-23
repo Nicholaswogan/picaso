@@ -1,7 +1,6 @@
 """Run single-atmosphere PICASO spectra with the experimental JAX solvers.
 
-Install PICASO and JAX and configure PICASO reference data. Set
-``JAX_ENABLE_X64=1`` before starting Python for the default float64 mode.
+Install PICASO and JAX and configure PICASO reference data.
 For example, with a pandas profile containing pressure in bar, temperature
 in kelvin and gas volume mixing ratios, and a local stellar spectrum::
 
@@ -47,7 +46,7 @@ from . import (Atmosphere, Clouds, Phase, Planet, Radtran, ReflectedSettings, St
 
 
 def opannection(filename_db, *, wave_range=None, method="resampled", resample=1,
-                query_method="linear", device="cpu", precision="float64", opacity_mode=None,
+                query_method="linear", device="cpu", opacity_mode=None,
                 tile_size="recommended"):
     """Connect a PICASO inputs.spectrum call to resampled JAX radiative transfer.
 
@@ -67,8 +66,6 @@ def opannection(filename_db, *, wave_range=None, method="resampled", resample=1,
         tables, log pressure.
     device : {"cpu", "gpu"}, optional
         Run on the CPU by default.
-    precision : {"float64", "float32"}, optional
-        The default requires JAX 64-bit mode.
     opacity_mode : {None, "streamed", "streamed_cached", "resident"}, optional
         CPU streams by default. Use "streamed_cached" to reuse HDF5
         chunk caches or "resident" to preload the selected tables.
@@ -85,6 +82,10 @@ def opannection(filename_db, *, wave_range=None, method="resampled", resample=1,
 
     Notes
     -----
+    The first spectrum call builds a Radtran model using JAX's precision
+    setting (float32 by default). For float64, set ``JAX_ENABLE_X64=1`` before
+    starting Python. Keep the setting unchanged while using the connection.
+
     When changing the opacity grid, rerun ``case.star()`` and set any
     wavelength-dependent surface reflectance on the new grid. PICASO
     stores the reflectance values without their original coordinates.
@@ -96,8 +97,7 @@ def opannection(filename_db, *, wave_range=None, method="resampled", resample=1,
     if not h5py.is_hdf5(filename_db):
         raise ValueError("filename_db must be a resampled HDF5 v2 file")
     with OpacityFile(filename_db, wave_range) as tables:
-        return _Connection(tables, tile_size, device=device, precision=precision,
-                           opacity_mode=opacity_mode)
+        return _Connection(tables, tile_size, device=device, opacity_mode=opacity_mode)
 
 
 class _Connection:

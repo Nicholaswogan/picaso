@@ -15,11 +15,10 @@ def clouds(atmosphere):
     return Clouds(np.array([0.85, 1.1, 1.55]), pressure, opd)
 
 
-@pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("mode", ["resident", "streamed"])
 def test_clouds_interpolate_on_partial_tiles(opacity_file, atmosphere, clouds, mode, precision):
     model = Radtran(opacity_file("log10_uint16"), ["N2", "CO2"],
-                    wavelength_range=(0.75, 1.75), opacity_mode=mode, precision=precision)
+                    wavelength_range=(0.75, 1.75), opacity_mode=mode)
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1.0, 1.0), Star(1.0)
 

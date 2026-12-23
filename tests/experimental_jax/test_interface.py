@@ -30,7 +30,7 @@ def set_star(case, opacity, tmp_path, **kwargs):
     case.star(opacity, filename=str(path), w_unit="um", f_unit="erg / (s cm3)", **kwargs)
 
 
-def test_transmission(case, atmosphere, opacity_file, tmp_path):
+def test_transmission(case, atmosphere, opacity_file, tmp_path, precision):
     path = opacity_file()
     with interface.opannection(path, wave_range=(0.75, 1.75), opacity_mode="streamed_cached") as opacity:
         np.testing.assert_array_equal(opacity.wno, 1.e4 / np.array([1.5, 1.25, 1.]))
@@ -40,6 +40,7 @@ def test_transmission(case, atmosphere, opacity_file, tmp_path):
         assert set(result) == {"wavenumber", "transit_depth"}
         np.testing.assert_array_equal(result["wavenumber"], opacity.wno)
         model = opacity._model
+        assert model.dtype == np.dtype(precision)
         profile = case.inputs["atmosphere"]["profile"]
         changed = profile[["temperature", "pressure", "CO2", "N2"]].copy()
         changed["temperature"] += 20
@@ -56,8 +57,11 @@ def test_transmission(case, atmosphere, opacity_file, tmp_path):
             ]:
                 expected = native.transmission_spectrum(column, Planet(1., 1.), star=Star(1.),
                                                         exclude_mol=exclusion)
-                np.testing.assert_allclose(observed["transit_depth"], expected.transit_depth[::-1] * np.asarray(factor),
-                                           rtol=1.e-12)
+                # PICASO applies the stellar correction on the host in float64
+                # before storing the result in the spectrum's dtype.
+                corrected = np.asarray(expected.transit_depth)[::-1] * np.asarray(factor)
+                assert observed["transit_depth"].dtype == native.dtype
+                np.testing.assert_allclose(observed["transit_depth"], corrected.astype(native.dtype), rtol=1.e-12)
         case.atmosphere(df=profile.assign(He=0.01))
         case.spectrum(opacity, calculation="transmission")
         assert opacity._model is not model
@@ -235,7 +239,7 @@ def test_cloud_grid_stays_compact(case, atmosphere, opacity_file, tmp_path):
     np.testing.assert_allclose(result["albedo"], reflected.albedo[::-1], rtol=1.e-11)
 
 
-def test_gpu_interface(case, atmosphere, opacity_file, tmp_path):
+def test_gpu_interface(case, atmosphere, opacity_file, tmp_path, precision):
     import jax
     try:
         jax.devices("gpu")
@@ -255,7 +259,7 @@ def test_gpu_interface(case, atmosphere, opacity_file, tmp_path):
             results.append(case.spectrum(opacity, calculation="transmission+thermal+reflected"))
             assert opacity._model.device.platform == device
     for key in ("transit_depth", "thermal", "albedo"):
-        np.testing.assert_allclose(results[0][key], results[1][key], rtol=1.e-10)
+        np.testing.assert_allclose(results[0][key], results[1][key], rtol=5.e-5 if precision == "float32" else 1.e-10)
 
 
 def test_stellar_setup_errors(case, opacity_file, tmp_path):

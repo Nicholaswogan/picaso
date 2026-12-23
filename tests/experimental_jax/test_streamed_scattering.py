@@ -8,12 +8,11 @@ from picaso.experimental_jax import Atmosphere, Clouds, Phase, Planet, Radtran, 
 
 
 @pytest.mark.parametrize("mode", ["thermal", "reflected"])
-@pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_streamed_scattering_autodiff_reuses_compilation(opacity_file, atmosphere, monkeypatch, caplog,
                                                         mode, precision):
     args = opacity_file("log10_uint16"), ["N2", "CO2"]
-    streamed = Radtran(*args, opacity_mode="streamed", precision=precision)
-    resident = Radtran(*args, opacity_mode="resident", precision=precision)
+    streamed = Radtran(*args, opacity_mode="streamed")
+    resident = Radtran(*args, opacity_mode="resident")
     pressure, _, mixing = atmosphere
     cloud_wave = np.array([0.65, 1.7])
     layers = np.sqrt(pressure[:-1] * pressure[1:])

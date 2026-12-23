@@ -248,6 +248,10 @@ class ReflectedSpectrum(NamedTuple):
 class Radtran:
     """Transmission, thermal emission, and reflected light with resampled opacities.
 
+    The model uses float32 unless JAX 64-bit mode is enabled at construction.
+    For float64, set ``JAX_ENABLE_X64=1`` before starting Python. Keep the
+    JAX setting unchanged while using the model.
+
     Parameters
     ----------
     opacity_filename : str or path_like
@@ -272,10 +276,6 @@ class Radtran:
         across calls to reuse HDF5's chunk caches. This can use more RAM
         per dataset. Use ``with Radtran(...) as model:`` or ``model.close()``
         to release the caches promptly.
-    precision : {"float64", "float32"}, optional
-        Floating-point precision. The default is "float64", which requires
-        enabling JAX 64-bit mode, for example with ``JAX_ENABLE_X64=1``.
-        Both precisions are supported in resident and streamed mode.
     device : {"cpu", "gpu"}, optional
         Use the first JAX device on the selected backend. The default is
         "cpu". GPU execution requires resident opacities.
@@ -300,18 +300,15 @@ class Radtran:
     continuum_processes : tuple of str
         Selected continuum dataset names, including binary pairs and
         single-absorber processes, before per-call exclusions.
+    dtype : numpy.dtype
+        Floating-point precision used for spectra.
     device : jax.Device
         JAX device used for the calculation and its outputs.
     """
 
     def __init__(self, opacity_filename, species, molecular_weights=None, *,
-                 wavelength_range=None,
-                 opacity_mode=None, precision="float64", device="cpu", cpu_opacity_unroll=1):
-        if precision not in ("float32", "float64"):
-            raise ValueError("precision must be 'float32' or 'float64'")
-        if precision == "float64" and not jax.config.x64_enabled:
-            raise ValueError("Set JAX_ENABLE_X64=1 before starting Python or pass precision='float32'.")
-        self._dtype = np.dtype(precision)
+                 wavelength_range=None, opacity_mode=None, device="cpu", cpu_opacity_unroll=1):
+        self._dtype = np.dtype(np.float64 if jax.config.x64_enabled else np.float32)
         if device not in ("cpu", "gpu"):
             raise ValueError("device must be 'cpu' or 'gpu'")
         if opacity_mode is None:
@@ -392,6 +389,11 @@ class Radtran:
             return array
 
         return jax.device_put(jax.tree_util.tree_map(cast, inputs), self._device)
+
+    @property
+    def dtype(self):
+        """Floating-point dtype selected when this model was constructed."""
+        return self._dtype
 
     @property
     def device(self):

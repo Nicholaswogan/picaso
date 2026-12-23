@@ -209,18 +209,18 @@ def test_exclude_rayleigh_and_all_opacity_with_jit(opacity_file, atmosphere):
 
 
 @pytest.mark.parametrize("storage", ["log10_float32", "log10_uint16"])
-@pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_streamed_spectrum_matches_resident(opacity_file, atmosphere, storage, precision):
     filename = opacity_file(storage)
     args = (filename, ["N2", "CO2"], [28., 44.])
     # Five wavelengths, starting inside the file and ending in a partial tile.
-    kwargs = dict(wavelength_range=(0.75, 1.75), precision=precision)
+    kwargs = dict(wavelength_range=(0.75, 1.75))
     resident = Radtran(*args, opacity_mode="resident", **kwargs)
     streamed = Radtran(*args, **kwargs, opacity_mode="streamed")
     expected = _spectrum(resident, *atmosphere, tile_size=2)
     actual = _spectrum(streamed, *atmosphere, tile_size=2)
 
     np.testing.assert_array_equal(streamed.wavelength, resident.wavelength)
+    assert streamed.dtype == resident.dtype == np.dtype(precision)
     assert streamed.wavelength.dtype == actual.dtype == expected.dtype == np.dtype(precision)
     assert actual.shape == (5,)
     rtol = 2e-7 if precision == "float32" else 2e-13
@@ -335,13 +335,13 @@ def test_streamed_reads_only_contributing_rows(opacity_file, atmosphere, monkeyp
     ]
 
 
-@pytest.mark.parametrize("storage, precision", [("log10_uint16", "float32"), ("log10_float32", "float64")])
+@pytest.mark.parametrize("storage, precision", [("log10_uint16", "float32"), ("log10_float32", "float64")], indirect=["precision"])
 def test_streamed_autodiff_matches_resident(opacity_file, atmosphere, storage, precision):
     from picaso.experimental_jax import Clouds
 
     filename = opacity_file(storage)
     args = filename, ["N2", "CO2"]
-    options = dict(wavelength_range=(0.75, 1.75), precision=precision)
+    options = dict(wavelength_range=(0.75, 1.75))
     resident = Radtran(*args, opacity_mode="resident", **options)
     streamed = Radtran(*args, **options, opacity_mode="streamed")
     pressure, temperature, mixing = atmosphere

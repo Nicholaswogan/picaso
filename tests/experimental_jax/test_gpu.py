@@ -31,7 +31,8 @@ def test_unbatched_line_only_gradients(gpu, opacity_file, lines):
             del file["header/" + key]
             file.create_dataset("header/" + key, data=values, dtype=h5py.string_dtype())
 
-    model = Radtran(path, names, np.linspace(20., 40., 20), device="gpu", precision="float32")
+    jax.config.update("jax_enable_x64", False)
+    model = Radtran(path, names, np.linspace(20., 40., 20), device="gpu")
 
     def loss(t, x):
         profile = Atmosphere(np.geomspace(1e-6, 1., 61), t, jax.numpy.broadcast_to(x[:, None], (20, 61)))
@@ -48,11 +49,10 @@ def test_unbatched_line_only_gradients(gpu, opacity_file, lines):
         np.testing.assert_allclose(value, batch[0], atol=1e-5 * np.max(np.abs(batch)), rtol=0)
 
 
-@pytest.mark.parametrize("precision,tile_size", [("float64", 3), ("float32", "recommended")])
-def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmosphere):
+@pytest.mark.parametrize("precision,tile_size", [("float64", 3), ("float32", "recommended")], indirect=["precision"])
+def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmosphere, x64):
     args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28., 44.])
-    reference = Radtran(*args)
-    model = Radtran(*args, device="gpu", precision=precision)
+    model = Radtran(*args, device="gpu")
     assert model.device == gpu
     assert model._resolve_tile_size("recommended") == model.wavelength.size
     assert all(table.device == gpu for table in model._tables)
@@ -60,7 +60,10 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
 
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1.2, 1.6), Star(0.95)
-    cpu_wavelength, cpu_depth = reference.transmission_spectrum(profile, planet, star=star, tile_size=3)
+    # Keep the CPU reference in double precision for both GPU modes.
+    with x64(True):
+        reference = Radtran(*args)
+        cpu_wavelength, cpu_depth = reference.transmission_spectrum(profile, planet, star=star, tile_size=3)
     cpu_profile = jax.device_put(profile, reference.device)
     wavelength, depth = model.transmission_spectrum(cpu_profile, planet, star=star, tile_size=tile_size)
     assert wavelength.device == depth.device == gpu
@@ -77,10 +80,11 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
 
     actual = jax.jit(jax.vmap(spectra, in_axes=(axes,)))(profiles)
     assert actual.device == gpu
-    expected = np.stack([
-        reference.transmission_spectrum(profile._replace(temperatures=t), planet, star=star, tile_size=3)[1]
-        for t in profiles.temperatures
-    ])
+    with x64(True):
+        expected = np.stack([
+            reference.transmission_spectrum(profile._replace(temperatures=t), planet, star=star, tile_size=3)[1]
+            for t in profiles.temperatures
+        ])
     assert np.max(np.abs(expected[0] - expected[1])) > spectrum_tolerance
     np.testing.assert_allclose(actual, expected, atol=spectrum_tolerance, rtol=0)
 
@@ -93,7 +97,9 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
 
         return jax.jit(jax.grad(mean_depth))(jax.device_put(profile.temperatures, rt.device))
 
-    actual_grad, expected_grad = gradient(model, tile_size), gradient(reference, 3)
+    actual_grad = gradient(model, tile_size)
+    with x64(True):
+        expected_grad = gradient(reference, 3)
     assert actual_grad.device == gpu
     assert np.isfinite(actual_grad).all() and np.any(np.asarray(expected_grad) != 0)
     gradient_tolerance = 3e-4 if precision == "float32" else 1e-10
@@ -103,7 +109,8 @@ def test_resident_gpu_transit(gpu, precision, tile_size, opacity_file, atmospher
 def test_recommended_gpu_tile_caps_the_width_on_a_large_grid(gpu, opacity_file, atmosphere):
     size = 16385
     filename = opacity_file("log10_uint16", wavelength_count=size)
-    model = Radtran(filename, ["N2", "CO2"], device="gpu", precision="float32")
+    jax.config.update("jax_enable_x64", False)
+    model = Radtran(filename, ["N2", "CO2"], device="gpu")
     assert model._resolve_tile_size("recommended") == 16384
     assert model._resolve_tile_size(size) == size
 
@@ -121,10 +128,9 @@ def test_gpu_requires_resident_opacities(opacity_file, mode):
         Radtran(opacity_file(), ["N2", "CO2"], [28., 44.], device="gpu", opacity_mode=mode)
 
 
-def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu):
+def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu, x64):
     args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28.0, 44.0])
     cpu = Radtran(*args)
-    model = Radtran(*args, device="gpu", precision="float32")
     profile, planet = Atmosphere(*atmosphere), Planet(1.1, 1.2)
     levels = profile.pressures
     opd = np.full((levels.size - 1, 2), 0.03)
@@ -140,17 +146,18 @@ def test_gpu_thermal_batch_matches_cpu(opacity_file, atmosphere, gpu):
         ).flux
 
     temperatures = np.stack((profile.temperatures, profile.temperatures + 20))
-    actual = jax.jit(jax.vmap(lambda t: spectrum(model, t)))(jax.device_put(temperatures, gpu))
+    with x64(False):
+        model = Radtran(*args, device="gpu")
+        actual = jax.jit(jax.vmap(lambda t: spectrum(model, t)))(jax.device_put(temperatures, gpu))
     expected = np.stack([spectrum(cpu, t) for t in temperatures])
     assert actual.device == gpu and actual.dtype == np.dtype("float32")
     np.testing.assert_allclose(actual, expected, rtol=5e-5)
 
 
 @pytest.mark.parametrize("angle_group", [1, 4, 64])
-def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu, angle_group):
+def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu, angle_group, x64):
     args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28.0, 44.0])
     cpu = Radtran(*args, opacity_mode="streamed")
-    model = Radtran(*args, device="gpu", precision="float32")
     profile, planet = Atmosphere(*atmosphere), Planet(1.1, 1.2)
     surface = Surface(True, 0.3)
     levels = profile.pressures
@@ -167,14 +174,16 @@ def test_gpu_reflected_batch_matches_cpu(opacity_file, atmosphere, gpu, angle_gr
         ).albedo
 
     angles = np.array([0.0, 0.8])
-    actual = jax.jit(jax.vmap(lambda angle: spectrum(model, angle)))(jax.device_put(angles, gpu))
+    with x64(False):
+        model = Radtran(*args, device="gpu")
+        actual = jax.jit(jax.vmap(lambda angle: spectrum(model, angle)))(jax.device_put(angles, gpu))
+        objective = jax.jit(jax.grad(lambda angle: spectrum(model, angle).sum()))
+        angle = jax.device_put(np.float32(0.8), gpu)
+        gradient = objective(angle)
     expected = np.stack([spectrum(cpu, angle) for angle in angles])
     assert actual.device == gpu and actual.dtype == np.dtype("float32")
     np.testing.assert_allclose(actual, expected, rtol=1e-4)
 
-    objective = jax.jit(jax.grad(lambda angle: spectrum(model, angle).sum()))
-    angle = jax.device_put(np.float32(0.8), gpu)
-    gradient = objective(angle)
     step = 1e-5
     reference = (spectrum(cpu, 0.8 + step).sum() - spectrum(cpu, 0.8 - step).sum()) / (2 * step)
     assert gradient.device == gpu and np.isfinite(gradient)

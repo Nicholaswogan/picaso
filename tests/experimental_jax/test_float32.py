@@ -9,20 +9,14 @@ from picaso.experimental_jax import Atmosphere, Planet, Radtran, Star
 from picaso.experimental_jax.transmission import prepare_atmosphere, prepare_geometry
 
 
-def test_float32_resident_spectrum_and_gradients(opacity_file, atmosphere):
+def test_float32_resident_spectrum_and_gradients(opacity_file, atmosphere, x64):
     args = (opacity_file("log10_uint16"), ["N2", "CO2"], [28.0, 44.0])
-    model32 = Radtran(*args, precision="float32")
     model64 = Radtran(*args)
     profile = Atmosphere(*atmosphere)
     planet, star = Planet(1.2, 1.6), Star(0.95)
 
     def spectrum(model, profile, planet, star):
         return model.transmission_spectrum(profile, planet, star=star, tile_size=3)[1]
-
-    depth32 = jax.jit(lambda a, p, s: spectrum(model32, a, p, s))(profile, planet, star)
-    depth64 = spectrum(model64, profile, planet, star)
-    assert depth32.dtype == jnp.float32
-    np.testing.assert_allclose(depth32, depth64, atol=1e-9, rtol=0)
 
     def gradient(model, dtype):
         inputs = jax.tree_util.tree_map(lambda x: jnp.asarray(x, dtype=dtype), (profile, planet, star))
@@ -32,8 +26,15 @@ def test_float32_resident_spectrum_and_gradients(opacity_file, atmosphere):
 
         return jax.jit(jax.grad(mean_depth, argnums=(0, 1, 2)))(*inputs)
 
-    grad32 = gradient(model32, jnp.float32)
+    with x64(False):
+        model32 = Radtran(*args, opacity_mode="resident")
+        depth32 = jax.jit(lambda a, p, s: spectrum(model32, a, p, s))(profile, planet, star)
+        grad32 = gradient(model32, jnp.float32)
+    depth64 = spectrum(model64, profile, planet, star)
     grad64 = gradient(model64, jnp.float64)
+    assert depth32.dtype == jnp.float32
+    np.testing.assert_allclose(depth32, depth64, atol=1e-9, rtol=0)
+
     # Temperature, abundances, planet parameters and stellar radius are
     # retrieval parameters. The pressure grid and anchor remain fixed here.
     for approx, reference in zip(
@@ -44,7 +45,7 @@ def test_float32_resident_spectrum_and_gradients(opacity_file, atmosphere):
         np.testing.assert_allclose(approx, reference, rtol=3e-4, atol=1e-7)
 
 
-def test_float32_cia_combines_exponents_before_exp(opacity_file):
+def test_float32_cia_combines_exponents_before_exp(opacity_file, x64):
     filename = opacity_file()
     with h5py.File(filename, "r+") as file:
         file["continuum/N2-N2"][:] = -50.0
@@ -54,12 +55,14 @@ def test_float32_cia_combines_exponents_before_exp(opacity_file):
     temperature = np.full_like(pressure, 300.0)
     profile = Atmosphere(pressure, temperature, np.ones((1, pressure.size)), reference_pressure=1e3)
     inputs = (profile, Planet(1., 1.))
-    models = [Radtran(filename, ["N2"], [28.0], precision=precision)
-              for precision in ("float32", "float64")]
-    fp32, fp64 = [
-        model.transmission_spectrum(*inputs, star=Star(1.), exclude_mol={"N2": "rayleigh"}).transit_depth
-        for model in models
-    ]
+
+    def spectrum():
+        model = Radtran(filename, ["N2"], [28.0])
+        return model.transmission_spectrum(*inputs, star=Star(1.), exclude_mol={"N2": "rayleigh"}).transit_depth
+
+    with x64(False):
+        fp32 = spectrum()
+    fp64 = spectrum()
 
     # The CIA coefficient in cm^5 underflows in float32, and the squared
     # number density overflows. The combined opacity still has a signal.
@@ -68,7 +71,7 @@ def test_float32_cia_combines_exponents_before_exp(opacity_file):
     np.testing.assert_allclose(fp32, fp64, atol=1e-9, rtol=0)
 
 
-def test_float32_cia_preserves_trace_species_contribution(opacity_file):
+def test_float32_cia_preserves_trace_species_contribution(opacity_file, x64):
     filename = opacity_file()
     with h5py.File(filename, "r+") as file:
         file["continuum/N2-xs"][:] = -200.0
@@ -80,14 +83,16 @@ def test_float32_cia_preserves_trace_species_contribution(opacity_file):
     mixing = np.broadcast_to(np.array([1., 1e-20, 1e-20])[:, None], (3, pressure.size))
     profile = Atmosphere(pressure, np.full_like(pressure, 300.), mixing)
     args = filename, ["N2", "H2", "O2"]
-    models = [Radtran(*args, precision=precision)
-              for precision in ("float32", "float64")]
-    fp32, fp64 = [
-        model.transmission_spectrum(
+
+    def spectrum():
+        model = Radtran(*args)
+        return model.transmission_spectrum(
             profile, Planet(1., 1.), star=Star(1.), exclude_mol=dict.fromkeys(model.species, "rayleigh"),
         ).transit_depth
-        for model in models
-    ]
+
+    with x64(False):
+        fp32 = spectrum()
+    fp64 = spectrum()
 
     # The trace abundances underflow if multiplied first in float32.
     # The synthetic cross section makes their combined CIA term measurable.
@@ -167,18 +172,17 @@ def test_transit_with_no_finite_hydrostatic_solution(opacity_file):
     assert np.isnan(depth).all()
 
 
-def test_float32_optically_thick_transit_has_finite_gradient(opacity_file, atmosphere):
+def test_float32_optically_thick_transit_has_finite_gradient(opacity_file, atmosphere, x64):
     filename = opacity_file()
     with h5py.File(filename, "r+") as file:
         file["molecular/CO2"][:] = -10.0
 
     profile = Atmosphere(*atmosphere)
     args = (filename, ["N2", "CO2"], [28.0, 44.0])
-    model32 = Radtran(*args, precision="float32")
     model64 = Radtran(*args)
     planet, star = Planet(1., 1.), Star(1.)
 
-    exclude = dict.fromkeys(model32.species, "rayleigh")
+    exclude = dict.fromkeys(model64.species, "rayleigh")
 
     def mean_depth(t):
         depth = model32.transmission_spectrum(
@@ -186,7 +190,9 @@ def test_float32_optically_thick_transit_has_finite_gradient(opacity_file, atmos
         ).transit_depth
         return depth.mean()
 
-    value, gradient = jax.jit(jax.value_and_grad(mean_depth))(jnp.asarray(profile.temperatures, jnp.float32))
+    with x64(False):
+        model32 = Radtran(*args)
+        value, gradient = jax.jit(jax.value_and_grad(mean_depth))(jnp.asarray(profile.temperatures, jnp.float32))
     expected = model64.transmission_spectrum(profile, planet, star=star, exclude_mol=exclude).transit_depth.mean()
     assert value > (6.3781e8 / 6.957e10)**2
     assert np.isfinite(gradient).all()
@@ -212,7 +218,7 @@ def test_layer_quotients_have_finite_float32_gradients_for_vanishing_depth():
 
 
 @pytest.mark.parametrize("kind", ["reflected", "thermal"])
-def test_float32_partial_tile_gradients_match_float64(opacity_file, atmosphere, kind):
+def test_float32_partial_tile_gradients_match_float64(opacity_file, atmosphere, kind, x64):
     from picaso.experimental_jax import Surface
 
     # Seven wavelengths in tiles of four leave a short final tile. Use negligible
@@ -225,10 +231,9 @@ def test_float32_partial_tile_gradients_match_float64(opacity_file, atmosphere, 
     args = (filename, ["N2", "CO2"], [28.0, 44.0])
     profile, planet = Atmosphere(*atmosphere), Planet(1.2, 1.6)
 
-    def gradient(precision):
-        model = Radtran(*args, precision=precision)
-        dtype = jnp.dtype(precision)
-        cast = lambda x: jnp.asarray(x, dtype=dtype)
+    def gradient():
+        model = Radtran(*args)
+        cast = lambda x: jnp.asarray(x, dtype=model.dtype)
 
         def total(temperature, mixing):
             inputs = Atmosphere(cast(profile.pressures), temperature, mixing), planet
@@ -238,6 +243,8 @@ def test_float32_partial_tile_gradients_match_float64(opacity_file, atmosphere, 
 
         return jax.jit(jax.grad(total, argnums=(0, 1)))(cast(profile.temperatures), cast(profile.mixing_ratios))
 
-    for approx, reference in zip(gradient("float32"), gradient("float64")):
+    with x64(False):
+        grad32 = gradient()
+    for approx, reference in zip(grad32, gradient()):
         assert np.isfinite(approx).all()
         np.testing.assert_allclose(approx, reference, rtol=1e-3, atol=1e-5 * np.abs(reference).max())
