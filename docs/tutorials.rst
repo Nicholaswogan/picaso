@@ -16,6 +16,7 @@ Step-by-step introductions to each part of PICASO, from a first spectrum to 3D m
    Brown Dwarf Spectroscopy <notebooks/A_basics/7_BrownDwarfs.py>
    Sonora Models (Bobcat, Elf Owl, Diamondback, Flame Skimmer) <notebooks/A_basics/8_SonoraModels.py>
    Geometric, Spherical & Bond Albedos <notebooks/A_basics/9_BondAlbedo.py>
+   Differentiable Spectra with JAX <notebooks/A_basics/10_ExperimentalJAX.py>
 
 .. toctree::
    :caption: Chemistry
