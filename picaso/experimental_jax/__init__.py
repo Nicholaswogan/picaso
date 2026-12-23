@@ -29,6 +29,22 @@ _DEFAULT_GPU_TILE_SIZE = 16384
 _GPU_OPACITY_UNROLL = 9
 
 
+def _host_array(value):
+    """Skip device arrays and tracers to avoid synchronization during validation."""
+    if isinstance(value, (jax.Array, jax.core.Tracer)):
+        return None
+    if isinstance(value, (list, tuple)):
+        if any(isinstance(x, (jax.Array, jax.core.Tracer)) for x in jax.tree_util.tree_leaves(value)):
+            return None
+    return np.asarray(value)
+
+
+def _check_positive(value, name):
+    array = _host_array(value)
+    if array is not None and not (np.isfinite(array).all() and (array > 0).all()):
+        raise ValueError(f"{name} must be finite and positive")
+
+
 class Atmosphere(NamedTuple):
     """Vertical atmospheric profile for a radiative transfer calculation.
 
@@ -41,11 +57,18 @@ class Atmosphere(NamedTuple):
         Positive level temperatures in kelvin.
     mixing_ratios : array_like, shape (n_species, n_levels)
         Nonnegative volume mixing ratios in `Radtran.species` order.
-        The sum at each level must be positive.
+        The sum at each level must be positive. The solver normalizes
+        each level to unit sum before calculating the mean molecular mass.
     reference_pressure : float, optional
         Pressure in bar at which the planetary radius is specified. The
         default is 1.0. Supply a pressure within the grid. The solver uses
         the first level whose pressure is greater than or equal to this value.
+
+    Notes
+    -----
+    Radtran checks shapes for all inputs and physical values for host
+    inputs. When supplying JAX arrays, ensure the values satisfy these
+    constraints before moving them to the device.
     """
 
     pressures: ArrayLike
@@ -272,6 +295,11 @@ class Radtran:
         Selected wavelength grid in microns.
     species : tuple of str
         Species names in mixing-ratio row order.
+    molecular_species : tuple of str
+        Species with selected molecular line tables, before per-call exclusions.
+    continuum_processes : tuple of str
+        Selected continuum dataset names, including binary pairs and
+        single-absorber processes, before per-call exclusions.
     device : jax.Device
         JAX device used for the calculation and its outputs.
     """
@@ -282,7 +310,7 @@ class Radtran:
         if precision not in ("float32", "float64"):
             raise ValueError("precision must be 'float32' or 'float64'")
         if precision == "float64" and not jax.config.x64_enabled:
-            raise ValueError("Radtran requires JAX float64. Set JAX_ENABLE_X64=1 before setup.")
+            raise ValueError("Set JAX_ENABLE_X64=1 before starting Python or pass precision='float32'.")
         self._dtype = np.dtype(precision)
         if device not in ("cpu", "gpu"):
             raise ValueError("device must be 'cpu' or 'gpu'")
@@ -301,7 +329,11 @@ class Radtran:
             cpu_opacity_unroll = operator.index(cpu_opacity_unroll)
             if cpu_opacity_unroll <= 0:
                 raise ValueError("cpu_opacity_unroll must be positive")
+        if isinstance(species, (str, bytes)):
+            raise TypeError("Pass a sequence of species names, e.g. ['CO'] for one gas.")
         species = tuple(species)
+        if not all(isinstance(name, str) and name.strip() for name in species):
+            raise ValueError("species names must be nonempty strings")
         if not species or len(set(species)) != len(species):
             raise ValueError("provide a nonempty list of unique species")
         if molecular_weights is None:
@@ -318,6 +350,8 @@ class Radtran:
         self._species = species
         self._device = jax.devices(device)[0]
         source = ResampledOpacitySource(opacity_filename, species, wavelength_range)
+        self.molecular_species = tuple(species[i] for i in source.axes.molecular_species)
+        self.continuum_processes = source.continuum_processes
         if device == "gpu":
             self._opacity_unroll = _GPU_OPACITY_UNROLL
         else:
@@ -466,6 +500,7 @@ class Radtran:
         star_radius = jax.device_put(jnp.asarray(star.radius, dtype=self._dtype), self._device)
         if star_radius.ndim != 0:
             raise ValueError("stellar radius must be a scalar")
+        _check_positive(star.radius, "stellar radius")
         inputs = pressure, temperature, mixing, radius, mass, star_radius * _R_SUN_CGS, reference
         cloud, mask = self._scene_inputs(clouds, pressure, exclude_mol)
         if self._source is None:
@@ -683,6 +718,16 @@ class Radtran:
             raise ValueError("mixing_ratios must have shape (species, pressure levels)")
         if any(value.ndim != 0 for value in (radius, mass, reference)):
             raise ValueError("radius, mass, and reference pressure must be scalars")
+        p = _host_array(atmosphere.pressures)
+        if p is not None and not (np.isfinite(p).all() and (p > 0).all() and (p[1:] > p[:-1]).all()):
+            raise ValueError("pressures must be finite, positive and strictly increasing")
+        x = _host_array(atmosphere.mixing_ratios)
+        if x is not None and not (np.isfinite(x).all() and (x >= 0).all() and (x > 0).any(axis=0).all()):
+            raise ValueError("mixing ratios must be finite and nonnegative with positive sums")
+        _check_positive(atmosphere.temperatures, "temperatures")
+        _check_positive(atmosphere.reference_pressure, "reference pressure")
+        _check_positive(planet.radius, "planet radius")
+        _check_positive(planet.mass, "planet mass")
         return pressure, temperature, mixing, radius * _R_EARTH_CGS, mass * _M_EARTH_CGS, reference
 
     def _scene_inputs(self, clouds, pressure, exclude_mol, *, scattering=False):
