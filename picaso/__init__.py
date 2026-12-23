@@ -7,5 +7,11 @@ except ImportError:
 
 # Find the reference data and stellar grids (environment variables, then the config
 # file, then the default data folder) before any module reads them from os.environ.
-from . import paths as _paths
-_paths.apply()
+try:
+    from . import paths as _paths
+except ModuleNotFoundError as exc:
+    # Standalone JAX needs no reference data or platformdirs.
+    if exc.name != "platformdirs":
+        raise
+else:
+    _paths.apply()

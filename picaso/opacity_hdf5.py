@@ -8,13 +8,13 @@ multiplies two. All coefficients are in CGS before the log10 encoding.
 """
 
 from contextlib import closing
+from functools import cache
 from io import BytesIO
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
 import h5py
-from numba import njit
 import numpy as np
 
 
@@ -333,11 +333,17 @@ def _stencil(temperatures, temperature, nearest, pressures=None, pressure=None):
     return rows
 
 
-@njit(cache=True)
 def _accumulate(out, raw, weight):
     """Add one weighted row without allocating a float64 temporary."""
     for i in range(out.size):
         out[i] += raw[i] * weight
+
+
+@cache
+def _accumulation_kernel():
+    """Load Numba only for lookup. JAX reads the tables directly."""
+    from numba import njit
+    return njit(cache=True)(_accumulate)
 
 
 class OpacityFile:
@@ -470,6 +476,7 @@ class OpacityFile:
             rows = _stencil(self.continuum_temperatures, temperature, nearest)
         else:
             raise ValueError(f"Unknown opacity group {group!r}")
+        accumulate = _accumulation_kernel()
         shape = (len(temperature), self.wno.size)
         result = {}
         for key in names:
@@ -495,7 +502,7 @@ class OpacityFile:
             for index, targets in rows.items():
                 raw = ds[(*index, band)][::-step]
                 for layer, weight in targets:
-                    _accumulate(out[layer], raw, weight)
+                    accumulate(out[layer], raw, weight)
             if ds.dtype.type == np.uint16:
                 out *= (ds.attrs["log10_max"] - ds.attrs["log10_min"]) / 65535.0
                 out += ds.attrs["log10_min"]
