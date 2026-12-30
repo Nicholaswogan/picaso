@@ -13,40 +13,35 @@ from .opacity_kernels import (
     prepare_scattering_grids, rayleigh_tau,
 )
 from .streaming import stream_tiles
-from .toon import layer_ratio, toon_matrix, toon_rhs
+from .toon import _positive_mode, add_layer, layer_ratio
 
 _PLANCK_SCALE = 2.0 * 6.62607004e-27 * 2.99792458e10**2 * 1e20
 _PLANCK_EXPONENT = 6.62607004e-27 * 2.99792458e10 / 1.38064852e-16 * 1e4
 _FLUX_UNIT = 1e6
 
 
-def _two_stream_coefficients(gamma, ep, em, source_up, source_down, top, bottom, reflectance):
-    """Assemble and solve the Toon tridiagonal system along the layer axis."""
-    (a, b, c), coupling = toon_matrix(gamma, ep, em, reflectance)
-    d = toon_rhs(gamma, coupling, source_up, source_down, top, bottom, reflectance)
-    zero = jnp.zeros_like(top)
+def _thermal_layer(state, layer, mu):
+    """Add the two-stream solution and its angular source integral."""
+    tau, albedo, asymmetry, base, slope = layer
+    g1 = 2.0 - albedo * (1.0 + asymmetry)
+    g2 = albedo * (1.0 - asymmetry)
+    g_sum = 2.0 * (1.0 - albedo * asymmetry)
+    eigenvalue = jnp.sqrt(g_sum * (2.0 * (1.0 - albedo)))
+    gamma = g2 / (g1 + eigenvalue)
+    growth = jnp.minimum(eigenvalue * tau, 35.0)
+    decay = jnp.exp(-growth)
 
-    @partial(jax.checkpoint, prevent_cse=False)
-    def eliminate(previous, row):
-        prev_c, prev_d = previous
-        lower, diagonal, upper, rhs = row
-        denom = diagonal - lower * prev_c
-        current = upper / denom, (rhs - lower * prev_d) / denom
-        return current, current
+    # With mu1=1/2, divide the two streams by pi and the upward
+    # angular source function by 2*pi. This keeps the solve dimensionless.
+    # The usual particular solution B +/- slope/g_sum diverges for thin
+    # layers. Shift it by homogeneous modes with amplitudes (-decay*A, A).
+    # Choosing A below cancels the offset for the incoming stream at each
+    # boundary. The outgoing offset then contains the small factor 1-decay.
+    shift = (slope / g_sum) / (1.0 - gamma * decay)
+    offset = shift * (-jnp.expm1(-growth)) * (1.0 + gamma)
+    source = base + slope * (albedo * asymmetry / g_sum)
+    change = slope * tau
 
-    _, (upper, rhs) = lax.scan(eliminate, (zero, zero), (a, b, c, d))
-
-    def substitute(next_value, row):
-        coeff, value = row
-        current = value - coeff * next_value
-        return current, current
-
-    _, solution = lax.scan(substitute, zero, (upper, rhs), reverse=True)
-    return solution[::2] + solution[1::2], solution[::2] - solution[1::2]
-
-
-def _source_step(flux, tau, growth, eigenvalue, positive, negative, source, change, mu):
-    """Propagate upward from the lower to the upper boundary of one layer."""
     x = tau / mu
     transmission = jnp.exp(-x)
     absorbed = -jnp.expm1(-x)
@@ -57,20 +52,13 @@ def _source_step(flux, tau, growth, eigenvalue, positive, negative, source, chan
                        absorbed / jnp.where(small, 1.0, x) - transmission)
     thermal = source * absorbed + change * linear
 
-    # Use the same capped exponent in propagation and integration. When
-    # lambda*mu is one the positive-mode integral has a finite limit.
-    capped = eigenvalue * tau > 35.0
-    safe_tau = jnp.where(capped, tau, 1.0)
-    mode = jnp.where(capped, 35.0 * mu / safe_tau, eigenvalue * mu) - 1.0
-    z = x * mode
-    small = jnp.abs(z) < 0.001
-    zs = jnp.where(small, z, 0.0)
-    positive_factor = jnp.where(
-        small, x * (1.0 + zs * (0.5 + zs * (1.0 / 6.0 + zs / 24.0))),
-        jnp.expm1(z) / jnp.where(small, 1.0, mode),
-    )
-    negative_factor = -jnp.expm1(-growth - x) / (eigenvalue * mu + 1.0)
-    return flux * transmission + positive * positive_factor + negative * negative_factor + thermal
+    positive = 0.5 * (2.0 - eigenvalue) * decay * _positive_mode(tau, eigenvalue, mu)
+    negative = 0.5 * gamma * (eigenvalue + 2.0) * -jnp.expm1(-growth - x) / (eigenvalue * mu + 1.0)
+    # Undo the particular solution's mode shift in the ray integral.
+    thermal = thermal + (negative - positive) * shift
+    upper = base + offset, base
+    lower = base + change, base + change - offset
+    return add_layer(state, gamma, growth, decay, upper, lower, transmission, positive, negative, thermal)
 
 
 def solve_thermal_tile(wavelength, pressure, temperature, tau, albedo, asymmetry, reflectance,
@@ -83,55 +71,29 @@ def solve_thermal_tile(wavelength, pressure, temperature, tau, albedo, asymmetry
     blackbody = jnp.exp(log_prefactor - exponent) / -jnp.expm1(-exponent)
     change = blackbody[1:] - blackbody[:-1]
     slope = layer_ratio(change, tau)
-    g1 = 2.0 - albedo * (1.0 + asymmetry)
-    g2 = albedo * (1.0 - asymmetry)
-    g_sum = 2.0 * (1.0 - albedo * asymmetry)
-    eigenvalue = jnp.sqrt(g_sum * (2.0 * (1.0 - albedo)))
-    gamma = g2 / (g1 + eigenvalue)
-    growth = jnp.minimum(eigenvalue * tau, 35.0)
-    ep = jnp.exp(growth)
-    em = 1.0 / ep
-
-    # With mu1=1/2, divide the two streams by pi and the upward
-    # angular source function by 2*pi. This keeps the solve dimensionless.
-    # The usual particular solution B +/- slope/g_sum diverges for thin
-    # layers. Shift it by homogeneous modes with amplitudes (-em*A, A).
-    # Choosing A below cancels the offset for the incoming stream at each
-    # boundary. The outgoing offset then contains the small factor 1-em.
-    shift = (slope / g_sum) / (1.0 - gamma * em)
-    offset = shift * (-jnp.expm1(-growth)) * (1.0 + gamma)
     base = blackbody[:-1]
-    lower_base = base + slope * tau
     top_tau = tau[0] * (pressure[0] / (pressure[1] - pressure[0]))
     top = -jnp.expm1(-2.0 * top_tau) * blackbody[0]
     bottom = ((1.0 - reflectance) * blackbody[-1] if hard_surface
               else blackbody[-1] + 0.5 * slope[-1])
-    positive, negative = _two_stream_coefficients(
-        gamma, ep, em, (base + offset, base),
-        (lower_base, lower_base - offset), top, bottom, reflectance,
-    )
-    # Restore the original mode amplitudes for the angular source integral.
-    positive = positive - em * shift
-    negative = negative + shift
-    positive = 0.5 * (2.0 - eigenvalue) * positive
-    negative = 0.5 * gamma * (eigenvalue + 2.0) * negative
-    source = base + slope * (albedo * asymmetry / g_sum)
-    change = slope * tau
 
     nodes = jnp.asarray(_DISK_NODES, dtype=tau.dtype)
     mu = jnp.sqrt(1.0 - nodes**2)[:, None]
     weights = jnp.asarray(_DISK_WEIGHTS, dtype=tau.dtype)
     boundary = (jnp.broadcast_to(bottom, (mu.shape[0], wavelength.size)) if hard_surface
                 else blackbody[-1] + slope[-1] * mu)
-    layer_inputs = tau, growth, eigenvalue, positive, negative, source, change
+    layer_inputs = tau, albedo, jnp.broadcast_to(asymmetry, tau.shape), base, slope
 
-    # Recompute the angular exponentials during differentiation instead of
-    # retaining them for every layer, wavelength, and batch member.
+    # Recompute layer coefficients during differentiation rather than
+    # retaining them for every layer, ray, wavelength, and batch member.
     @partial(jax.checkpoint, prevent_cse=False)
-    def propagate(flux, layer):
-        return _source_step(flux, *layer, mu), None
+    def propagate(state, layer):
+        return _thermal_layer(state, layer, mu), None
 
-    top_flux, _ = lax.scan(propagate, boundary, layer_inputs, reverse=True)
+    reflectance = jnp.broadcast_to(reflectance, bottom.shape)
+    initial = reflectance, bottom, jnp.zeros_like(boundary), boundary
+    (_, _, response, emitted), _ = lax.scan(propagate, initial, layer_inputs, reverse=True)
+    top_flux = response * top + emitted
     return (weights @ top_flux) * (2.0 * jnp.pi * _FLUX_UNIT)
 
 
