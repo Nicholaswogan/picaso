@@ -17,7 +17,7 @@ from .opacity_kernels import (
 )
 from .raman import _RAYLEIGH_BASELINE, pollack_factor
 from .streaming import stream_tiles
-from .toon import layer_ratio, toon_matrix, toon_rhs
+from .toon import _positive_mode, add_layer, layer_ratio
 
 
 @jax.tree_util.register_pytree_node_class
@@ -174,58 +174,6 @@ def _diffuse_phase(g, ray_fraction, viewing, form):
     return common + dipole, common - dipole
 
 
-def _factor_tridiagonal(matrix):
-    a, b, c = matrix
-
-    @partial(jax.checkpoint, prevent_cse=False)
-    def factor(previous, row):
-        lower, diagonal, upper = row
-        inv_pivot = 1.0 / (diagonal - lower * previous)
-        modified_upper = upper * inv_pivot
-        return modified_upper, (modified_upper, inv_pivot)
-
-    _, (upper, inv_pivot) = lax.scan(factor, jnp.zeros_like(a[0]), (a, b, c))
-    return a, upper, inv_pivot
-
-
-def _solve_factored(factors, rhs):
-    lower, upper, inv_pivot = factors
-
-    @partial(jax.checkpoint, prevent_cse=False)
-    def eliminate(previous, index):
-        a, inv, d = lower[index], inv_pivot[index], rhs[index]
-        value = (d - a * previous) * inv
-        return value, value
-
-    zero = jnp.zeros_like(rhs[0])
-    # Index the captured arrays so vmap can keep the RHS in batch-major order.
-    _, values = lax.scan(eliminate, zero, jnp.arange(rhs.shape[0]))
-
-    @partial(jax.checkpoint, prevent_cse=False)
-    def back_substitute(next_value, row):
-        c, d = row
-        value = d - c * next_value
-        return value, value
-
-    _, solution = lax.scan(back_substitute, zero, (upper, values), reverse=True)
-    return solution[::2] + solution[1::2], solution[::2] - solution[1::2]
-
-
-def _positive_mode(tau, eigenvalue, viewing):
-    x = tau / viewing
-    mode = eigenvalue * viewing - 1.0
-    # Integrate the capped mode consistently and evaluate the resonant limit.
-    # Guard the division with the branch condition itself: for tiny tau the unselected 35 / tau
-    # branch still has a 1 / tau**2 derivative, which overflows float32 and turns into NaN.
-    capped = eigenvalue * tau > 35.0
-    mode = jnp.where(capped, 35.0 * viewing / jnp.where(capped, tau, 1.0) - 1.0, mode)
-    z = x * mode
-    small = jnp.abs(z) < 1e-3
-    zs = jnp.where(small, z, 0.0)
-    return jnp.where(small, x * (1.0 + zs * (0.5 + zs * (1.0 / 6.0 + zs / 24.0))),
-                     jnp.expm1(z) / jnp.where(small, 1.0, mode))
-
-
 def _beam_difference(tau, beam_rate, eigenvalue):
     """Return the divided difference of the two decaying beam exponentials."""
     gap = jnp.abs(eigenvalue - beam_rate)
@@ -258,7 +206,6 @@ def _integrated_beam_difference(tau, beam_rate, eigenvalue, viewing_rate):
 
 def _reflected_angle(geometry, coefficients, optics, reflectance, direct_phase, settings):
     incident, viewing = geometry
-    g1, g2, eigenvalue, gamma, growth, ep, em, coupling, factors, cloud_fraction, ray_fraction = coefficients
     original, diffuse = optics
     # Zero weight facets are handled by the disk integration. Finite cosines
     # also keep the limiting calculation and its gradients well defined.
@@ -266,50 +213,56 @@ def _reflected_angle(geometry, coefficients, optics, reflectance, direct_phase, 
     incident, viewing = jnp.maximum(incident, eps), jnp.maximum(viewing, eps)
     inv_incident = 1.0 / incident
     inv_viewing = 1.0 / viewing
-    asymmetry = cloud_fraction * diffuse.asymmetry
-    if settings.toon_coefficients == "eddington":
-        g3 = (2.0 - 3.0 * asymmetry * incident) / 4.0
-    else:
-        g3 = 0.5 * (1.0 - sqrt(3.0) * asymmetry * incident)
-
-    # Absorb the resonant homogeneous mode into the unknown coefficient.
-    # The forced beam then uses divided differences with finite limits.
-    g4 = 1.0 - g3
-    beam_up = jnp.exp(-diffuse.tau[:-1] * inv_incident)
-    scale = diffuse.albedo * beam_up / (eigenvalue + inv_incident)
-    direct_plus = scale * (g3 + gamma * g4)
-    forced_minus = scale * (g4 * (g1 + inv_incident) + g2 * g3)
-    minus_down = forced_minus * _beam_difference(diffuse.dtau, inv_incident, eigenvalue)
-    upper = direct_plus, jnp.zeros_like(direct_plus)
-    lower = direct_plus * jnp.exp(-diffuse.dtau * inv_incident) + gamma * minus_down, minus_down
     b_surface = reflectance * incident * jnp.exp(-diffuse.tau[-1] * inv_incident)
-    rhs = toon_rhs(gamma, coupling, upper, lower, jnp.zeros_like(b_surface), b_surface, reflectance)
-    positive, negative = _solve_factored(factors, rhs)
-    boundary = positive[-1] * ep[-1] + gamma[-1] * negative[-1] * em[-1] + lower[0][-1]
 
-    multi_plus, multi_minus = _diffuse_phase(asymmetry, ray_fraction, viewing, settings.multi_phase)
-    g_source = 0.5 * diffuse.albedo * positive * (multi_plus + gamma * multi_minus)
-    h_source = 0.5 * diffuse.albedo * negative * (gamma * multi_plus + multi_minus)
-    a_source = 0.5 * diffuse.albedo * multi_plus * direct_plus
-    forced_source = 0.5 * diffuse.albedo * (gamma * multi_plus + multi_minus) * forced_minus
-    inv_slant = inv_incident + inv_viewing
-    angle_factor = incident / (incident + viewing)
-    single = (0.25 * original.albedo * direct_phase * jnp.exp(-original.tau[:-1] * inv_incident)
-              * -jnp.expm1(-original.dtau * inv_slant) * angle_factor)
-    multiple = (a_source * -jnp.expm1(-diffuse.dtau * inv_slant) * angle_factor
-                + forced_source * _integrated_beam_difference(diffuse.dtau, inv_incident, eigenvalue, inv_viewing)
-                + g_source * _positive_mode(diffuse.dtau, eigenvalue, viewing)
-                + h_source * -jnp.expm1(-growth - diffuse.dtau * inv_viewing) / (eigenvalue * viewing + 1.0))
-    sources = single + multiple
+    # Pair each layer with the cumulative optical depth at its top.
+    def layers(optics):
+        return optics._replace(tau=optics.tau[:-1])
 
     @partial(jax.checkpoint, prevent_cse=False)
-    def propagate(intensity, index):
-        tau, contribution = diffuse.dtau[index], sources[index]
-        return intensity * jnp.exp(-tau * inv_viewing) + contribution, None
+    def propagate(state, layer):
+        original, diffuse, coefficients, direct_phase = layer
+        g1, g2, eigenvalue, gamma, growth, decay, asymmetry, ray_fraction = coefficients
+        if settings.toon_coefficients == "eddington":
+            g3 = (2.0 - 3.0 * asymmetry * incident) / 4.0
+        else:
+            g3 = 0.5 * (1.0 - sqrt(3.0) * asymmetry * incident)
 
-    # Use the same indexed sweep for the per-angle source terms.
-    intensity, _ = lax.scan(propagate, boundary, jnp.arange(diffuse.dtau.shape[0]), reverse=True)
-    return intensity
+        # Absorb the resonant homogeneous mode into the unknown coefficient.
+        # The forced beam then uses divided differences with finite limits.
+        g4 = 1.0 - g3
+        beam_up = jnp.exp(-diffuse.tau * inv_incident)
+        scale = diffuse.albedo * beam_up / (eigenvalue + inv_incident)
+        direct_plus = scale * (g3 + gamma * g4)
+        forced_minus = scale * (g4 * (g1 + inv_incident) + g2 * g3)
+        minus_down = forced_minus * _beam_difference(diffuse.dtau, inv_incident, eigenvalue)
+        upper = direct_plus, jnp.zeros_like(direct_plus)
+        lower = direct_plus * jnp.exp(-diffuse.dtau * inv_incident) + gamma * minus_down, minus_down
+
+        multi_plus, multi_minus = _diffuse_phase(asymmetry, ray_fraction, viewing, settings.multi_phase)
+        g_source = 0.5 * diffuse.albedo * decay * (multi_plus + gamma * multi_minus)
+        h_source = 0.5 * diffuse.albedo * (gamma * multi_plus + multi_minus)
+        a_source = 0.5 * diffuse.albedo * multi_plus * direct_plus
+        forced_source = h_source * forced_minus
+        inv_slant = inv_incident + inv_viewing
+        angle_factor = incident / (incident + viewing)
+        single = (0.25 * original.albedo * direct_phase * jnp.exp(-original.tau * inv_incident)
+                  * -jnp.expm1(-original.dtau * inv_slant) * angle_factor)
+        source = (single + a_source * -jnp.expm1(-diffuse.dtau * inv_slant) * angle_factor
+                  + forced_source * _integrated_beam_difference(diffuse.dtau, inv_incident, eigenvalue, inv_viewing))
+        positive = g_source * _positive_mode(diffuse.dtau, eigenvalue, viewing)
+        negative = h_source * -jnp.expm1(-growth - diffuse.dtau * inv_viewing) / (eigenvalue * viewing + 1.0)
+        transmission = jnp.exp(-diffuse.dtau * inv_viewing)
+
+        return add_layer(state, gamma, growth, decay, upper, lower,
+                         transmission, positive, negative, source), None
+
+    # A Lambert surface has the same boundary condition for both maps.
+    reflectance = jnp.broadcast_to(reflectance, b_surface.shape)
+    boundary = reflectance, b_surface, reflectance, b_surface
+    inputs = layers(original), layers(diffuse), coefficients, direct_phase
+    (_, _, _, intensity), _ = lax.scan(propagate, boundary, inputs, reverse=True)
+    return intensity  # No incident diffuse flux at the top.
 
 
 def solve_reflected_tile(original, diffuse, cloud_fraction, ray_fraction, reflectance, geometry, settings,
@@ -326,11 +279,8 @@ def solve_reflected_tile(original, diffuse, cloud_fraction, ray_fraction, reflec
     eigenvalue = jnp.sqrt(3.0 * (1.0 - w) * (1.0 - w * g))
     gamma = g2 / (g1 + eigenvalue)
     growth = jnp.minimum(eigenvalue * diffuse.dtau, 35.0)
-    ep = jnp.exp(growth)
-    em = 1.0 / ep
-    matrix, coupling = toon_matrix(gamma, ep, em, reflectance)
-    factors = _factor_tridiagonal(matrix)
-    coefficients = g1, g2, eigenvalue, gamma, growth, ep, em, coupling, factors, cloud_fraction, ray_fraction
+    decay = jnp.exp(-growth)
+    coefficients = g1, g2, eigenvalue, gamma, growth, decay, g, ray_fraction
     direct = _direct_phase(original.asymmetry, cloud_fraction, ray_fraction, geometry.cos_phase, settings)
 
     def intensity(incident, viewing):

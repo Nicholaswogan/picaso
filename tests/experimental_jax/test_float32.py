@@ -200,8 +200,7 @@ def test_float32_optically_thick_transit_has_finite_gradient(opacity_file, atmos
 
 
 def test_layer_quotients_have_finite_float32_gradients_for_vanishing_depth():
-    from picaso.experimental_jax.reflected import _positive_mode
-    from picaso.experimental_jax.toon import layer_ratio
+    from picaso.experimental_jax.toon import _positive_mode, layer_ratio
 
     tau = jnp.asarray([1e-30, 1e-20, 0.0, 1e-3, 40.0], dtype=jnp.float32)
     scattering = jnp.asarray([0.0, 1e-21, 0.0, 5e-4, 10.0], dtype=jnp.float32)

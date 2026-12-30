@@ -1,4 +1,4 @@
-"""Layer interface and boundary equations shared by the Toon solvers."""
+"""Layer adding and source integrals shared by the Toon solvers."""
 
 import jax
 import jax.numpy as jnp
@@ -26,36 +26,61 @@ def _layer_ratio_jvp(primals, tangents):
     return quotient, jnp.where(positive, tangent, 0.0)
 
 
-def _rows(first, odd, even, last):
-    pairs = jnp.stack((odd, even), axis=1).reshape(-1, odd.shape[-1])
-    return jnp.concatenate((first[None, :], pairs, last[None, :]), axis=0)
+def _positive_mode(tau, eigenvalue, viewing):
+    """Integrate the growing homogeneous mode along an outgoing ray."""
+    x = tau / viewing
+    mode = eigenvalue * viewing - 1.0
+    # Integrate the capped mode consistently and evaluate the resonant limit.
+    # Guard the division with the branch condition itself: for tiny tau the unselected 35 / tau
+    # branch still has a 1 / tau**2 derivative, which overflows float32 and turns into NaN.
+    capped = eigenvalue * tau > 35.0
+    mode = jnp.where(capped, 35.0 * viewing / jnp.where(capped, tau, 1.0) - 1.0, mode)
+    z = x * mode
+    small = jnp.abs(z) < 1e-3
+    zs = jnp.where(small, z, 0.0)
+    return jnp.where(small, x * (1.0 + zs * (0.5 + zs * (1.0 / 6.0 + zs / 24.0))),
+                     jnp.expm1(z) / jnp.where(small, 1.0, mode))
 
 
-def toon_matrix(gamma, ep, em, reflectance):
-    e1, e2 = ep + gamma * em, ep - gamma * em
-    e3, e4 = gamma * ep + em, gamma * ep - em
-    g = gamma[1:]
-    a1 = (e1[:-1] + e3[:-1]) * (g - 1.0)
-    b1 = (e2[:-1] + e4[:-1]) * (g - 1.0)
-    c1 = 2.0 * (1.0 - g**2)
-    a2 = 2.0 * (1.0 - gamma[:-1]**2)
-    b2 = (e1[:-1] - e3[:-1]) * (g + 1.0)
-    c2 = a1
-    zero = jnp.zeros_like(gamma[0])
-    a = _rows(zero, a1, a2, e1[-1] - reflectance * e3[-1])
-    b = _rows(gamma[0] + 1.0, b1, b2, e2[-1] - reflectance * e4[-1])
-    c = _rows(gamma[0] - 1.0, c1, c2, zero)
-    return (a, b, c), (e1, e3)
+def add_layer(state, gamma, growth, decay, upper, lower, transmission, positive, negative, source):
+    """Add one layer above a stack with U = R D + S and I = A D + B.
 
+    U and D are the upward and downward diffuse streams at the stack's
+    top. I is the outgoing intensity along each viewing ray. X and Y are
+    the homogeneous amplitudes referenced to the bottom and top of the
+    new layer, respectively. With e = decay and g = gamma, the streams are
 
-def toon_rhs(gamma, coupling, source_up, source_down, top, bottom, reflectance):
-    e1, e3 = coupling
-    g = gamma[1:]
-    plus_up, minus_up = source_up
-    plus_down, minus_down = source_down
-    plus_jump = plus_up[1:] - plus_down[:-1]
-    minus_jump = minus_down[:-1] - minus_up[1:]
-    d1 = (g - 1.0) * plus_jump + (1.0 - g) * minus_jump
-    d2 = e3[:-1] * plus_jump + e1[:-1] * minus_jump
+        D_top    = down   + g e X + Y     U_top    = up   + e X + g Y
+        D_bottom = down_b + g X + e Y     U_bottom = up_b + X + g e Y
 
-    return _rows(top - minus_up[0], d1, d2, bottom - plus_down[-1] + reflectance * minus_down[-1])
+    The ray integral is
+
+        I_top = transmission * I_bottom + positive * X + negative * Y + source.
+
+    Carrying both affine maps lets us impose the incident flux at the end
+    of a single upward sweep, without reconstructing the interior fields.
+    """
+    R, S, A, B = state
+    up, down = upper
+    up_b, down_b = lower
+    loss = -jnp.expm1(-2.0 * growth)
+    # Factor 1 - gamma**2 before adding the optical-depth correction
+    # to retain precision in thin, nearly conservative layers.
+    contrast = (1.0 - gamma) * (1.0 + gamma)
+    denom = contrast + gamma * (gamma - R) * loss
+
+    # With d = D_top - down, Y = d - gamma * decay * X.
+    # Apply U_bottom = R D_bottom + S to get X = x0 + x1 * d.
+    x0 = (S - up_b + R * down_b) / denom
+    x1 = decay * (R - gamma) / denom
+    through = decay * contrast
+    gain = through / denom
+    # D_bottom = offset + gain * d
+    offset = down_b + gamma * loss * x0
+    # Equivalent to gamma + through * x1, with an exact transparent limit.
+    R_top = R + (gamma - R) * (1.0 - gamma * R) * loss / denom
+    S_top = up + through * x0 - R_top * down
+    weight = positive - negative * gamma * decay
+    A_top = transmission * A * gain + negative + weight * x1
+    B_top = transmission * (B + A * offset) + source + weight * x0 - A_top * down
+    return R_top, S_top, A_top, B_top
