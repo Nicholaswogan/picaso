@@ -95,13 +95,8 @@ class ReflectedSettings:
 
 class _Optics(NamedTuple):
     dtau: jax.Array
-    tau: jax.Array
     albedo: jax.Array
     asymmetry: jax.Array
-
-
-def _cumulative(dtau):
-    return jnp.pad(jnp.cumsum(dtau, axis=0), ((1, 0), (0, 0)))
 
 
 def reflected_optics(gas, rayleigh, cloud_depth, cloud_albedo, asymmetry, delta_eddington,
@@ -116,7 +111,7 @@ def reflected_optics(gas, rayleigh, cloud_depth, cloud_albedo, asymmetry, delta_
     # Keep the original undelta-scaled Rayleigh convention of the core solver.
     ceiling = 1.0 - max(1e-8, jnp.finfo(dtau.dtype).eps / 2.0)
     albedo = jnp.minimum(layer_ratio(raman_factor * rayleigh + cloud_scattering, dtau), ceiling)
-    original = _Optics(dtau, _cumulative(dtau), albedo, g)
+    original = _Optics(dtau, albedo, g)
     if delta_eddington:
         # Batalha et al. (2019), Eq. 12. Rayleigh has zero first moment.
         g_mix = cloud_fraction * g
@@ -126,7 +121,7 @@ def reflected_optics(gas, rayleigh, cloud_depth, cloud_albedo, asymmetry, delta_
         g_diffuse = layer_ratio(g, 1.0 + g_mix)
         scale = 1.0 - albedo * forward
         dtau_diffuse = dtau * scale
-        diffuse = _Optics(dtau_diffuse, _cumulative(dtau_diffuse),
+        diffuse = _Optics(dtau_diffuse,
                           albedo * scatter_scale / scale, g_diffuse)
     else:
         diffuse = original
@@ -213,11 +208,11 @@ def _reflected_angle(geometry, coefficients, optics, reflectance, direct_phase, 
     incident, viewing = jnp.maximum(incident, eps), jnp.maximum(viewing, eps)
     inv_incident = 1.0 / incident
     inv_viewing = 1.0 / viewing
-    b_surface = reflectance * incident * jnp.exp(-diffuse.tau[-1] * inv_incident)
-
-    # Pair each layer with the cumulative optical depth at its top.
-    def layers(optics):
-        return optics._replace(tau=optics.tau[:-1])
+    reflectance = jnp.broadcast_to(reflectance, diffuse.dtau.shape[1:])
+    b_surface = reflectance * incident
+    # With no delta scaling, reflected_optics returns the same optics
+    # for both paths. In that case one beam response suffices.
+    same_beam = original is diffuse
 
     @partial(jax.checkpoint, prevent_cse=False)
     def propagate(state, layer):
@@ -231,13 +226,13 @@ def _reflected_angle(geometry, coefficients, optics, reflectance, direct_phase, 
         # Absorb the resonant homogeneous mode into the unknown coefficient.
         # The forced beam then uses divided differences with finite limits.
         g4 = 1.0 - g3
-        beam_up = jnp.exp(-diffuse.tau * inv_incident)
-        scale = diffuse.albedo * beam_up / (eigenvalue + inv_incident)
+        scale = diffuse.albedo / (eigenvalue + inv_incident)
         direct_plus = scale * (g3 + gamma * g4)
         forced_minus = scale * (g4 * (g1 + inv_incident) + g2 * g3)
         minus_down = forced_minus * _beam_difference(diffuse.dtau, inv_incident, eigenvalue)
         upper = direct_plus, jnp.zeros_like(direct_plus)
-        lower = direct_plus * jnp.exp(-diffuse.dtau * inv_incident) + gamma * minus_down, minus_down
+        beam = jnp.exp(-diffuse.dtau * inv_incident)
+        lower = direct_plus * beam + gamma * minus_down, minus_down
 
         multi_plus, multi_minus = _diffuse_phase(asymmetry, ray_fraction, viewing, settings.multi_phase)
         g_source = 0.5 * diffuse.albedo * decay * (multi_plus + gamma * multi_minus)
@@ -246,23 +241,38 @@ def _reflected_angle(geometry, coefficients, optics, reflectance, direct_phase, 
         forced_source = h_source * forced_minus
         inv_slant = inv_incident + inv_viewing
         angle_factor = incident / (incident + viewing)
-        single = (0.25 * original.albedo * direct_phase * jnp.exp(-original.tau * inv_incident)
+        single = (0.25 * original.albedo * direct_phase
                   * -jnp.expm1(-original.dtau * inv_slant) * angle_factor)
-        source = (single + a_source * -jnp.expm1(-diffuse.dtau * inv_slant) * angle_factor
+        source = (a_source * -jnp.expm1(-diffuse.dtau * inv_slant) * angle_factor
                   + forced_source * _integrated_beam_difference(diffuse.dtau, inv_incident, eigenvalue, inv_viewing))
         positive = g_source * _positive_mode(diffuse.dtau, eigenvalue, viewing)
         negative = h_source * -jnp.expm1(-growth - diffuse.dtau * inv_viewing) / (eigenvalue * viewing + 1.0)
         transmission = jnp.exp(-diffuse.dtau * inv_viewing)
 
-        return add_layer(state, gamma, growth, decay, upper, lower,
-                         transmission, positive, negative, source), None
+        R, S, A, B = state[:4]
+        # Use unit incident beam at the new layer top. The layers below
+        # see its transmitted fraction. Only S and B scale with the beam,
+        # since R and A describe the response to diffuse illumination.
+        incoming = R, beam * S, A, beam * B
+        if same_beam:
+            return add_layer(incoming, gamma, growth, decay, upper, lower,
+                             transmission, positive, negative, source + single), None
+        diffuse_state = add_layer(incoming, gamma, growth, decay, upper, lower,
+                                  transmission, positive, negative, source)
+        # For delta scaling the incoming path of the single-scattering
+        # term uses the original optical depth. Keep it separate until
+        # the top, where both incident beams have unit amplitude.
+        direct = single + transmission * jnp.exp(-original.dtau * inv_incident) * state[4]
+        return (*diffuse_state, direct), None
 
-    # A Lambert surface has the same boundary condition for both maps.
-    reflectance = jnp.broadcast_to(reflectance, b_surface.shape)
     boundary = reflectance, b_surface, reflectance, b_surface
-    inputs = layers(original), layers(diffuse), coefficients, direct_phase
-    (_, _, _, intensity), _ = lax.scan(propagate, boundary, inputs, reverse=True)
-    return intensity  # No incident diffuse flux at the top.
+    inputs = original, diffuse, coefficients, direct_phase
+    if same_beam:
+        result, _ = lax.scan(propagate, boundary, inputs, reverse=True)
+        return result[3]
+    initial = (*boundary, jnp.zeros_like(b_surface))
+    result, _ = lax.scan(propagate, initial, inputs, reverse=True)
+    return result[3] + result[4]
 
 
 def solve_reflected_tile(original, diffuse, cloud_fraction, ray_fraction, reflectance, geometry, settings,
@@ -325,7 +335,9 @@ def reflected_tile(tables, axes, atmosphere, interpolate, start, width, encoding
     factor = _RAYLEIGH_BASELINE if raman is None else lax.dynamic_slice_in_dim(raman, spectral_start, width)
 
     def solve(depth, albedo, asymmetry):
-        optics = reflected_optics(gas, rayleigh, depth, albedo, asymmetry, settings.delta_eddington, factor)
+        # Without clouds, the forward fraction vanishes identically.
+        optics = reflected_optics(gas, rayleigh, depth, albedo, asymmetry,
+                                  settings.delta_eddington and cloud is not None, factor)
         return solve_reflected_tile(*optics, reflectance, geometry, settings, angle_group)
 
     if cloud is None:
