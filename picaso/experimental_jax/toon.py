@@ -57,8 +57,11 @@ def add_layer(state, gamma, growth, decay, upper, lower, transmission, positive,
 
         I_top = transmission * I_bottom + positive * X + negative * Y + source.
 
-    Carrying both affine maps lets us impose the incident flux at the end
-    of a single upward sweep, without reconstructing the interior fields.
+    The diffuse flux update (R, S) is the upward adding recurrence in
+    Shonk & Hogan (2008), Eqs. (9)-(12), doi:10.1175/2007JCLI1940.1,
+    and Robinson & Crisp (2018), Eqs. (6)-(8), doi:10.1016/j.jqsrt.2018.03.002.
+    We also carry (A, B) for each ray to obtain the emergent intensity
+    in the same upward sweep without reconstructing the interior fields.
     """
     R, S, A, B = state
     up, down = upper
